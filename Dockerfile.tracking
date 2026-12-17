@@ -4,7 +4,7 @@ COPY requirements-tracking.txt /tmp/requirements-tracking.txt
 RUN pip install -r /tmp/requirements-tracking.txt \
     && rm -f /tmp/requirements-tracking.txt
 
-COPY biohub_tracker/tracker/ /app/tracker/
+COPY UNET_RUNS/biohub_tracker/tracker/ /app/tracker/
 COPY inference_codes/track_kalman_v4.py /app/inference_codes/track_kalman_v4.py
 
 RUN python -c "\

@@ -8,7 +8,7 @@ RUN pip install -r /tmp/requirements-detection.txt \
 
 # Minimal biohub package (includes registry.py, constants.py, config.py, infer.py,
 # data/{io,norm}.py, features/{builders,filters}.py, plus model defs imported by infer.py)
-COPY biohub/ /app/biohub/
+COPY UNET_RUNS/biohub_unet/src/biohub/ /app/biohub/
 COPY inference_codes/detect_unet.py /app/inference_codes/detect_unet.py
 
 RUN python -c "\

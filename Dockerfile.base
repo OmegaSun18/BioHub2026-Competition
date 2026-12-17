@@ -65,8 +65,8 @@ COPY load_gen.py /app/load_gen.py
 
 # Evaluation assets used by load-gen inside /opt/eval-venv (not mounted into tracking pod)
 COPY eval/evaluate_all.py /opt/eval/evaluate_all.py
-COPY biohub_tracker/tracker/__init__.py /opt/eval/tracker/__init__.py
-COPY biohub_tracker/tracker/score.py /opt/eval/tracker/score.py
-COPY biohub_tracker/tracker/official/ /opt/eval/tracker/official/
+COPY UNET_RUNS/biohub_tracker/tracker/__init__.py /opt/eval/tracker/__init__.py
+COPY UNET_RUNS/biohub_tracker/tracker/score.py /opt/eval/tracker/score.py
+COPY UNET_RUNS/biohub_tracker/tracker/official/ /opt/eval/tracker/official/
 
 CMD ["python", "/app/server.py"]
