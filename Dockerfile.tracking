@@ -1,0 +1,16 @@
+FROM biohub-base:latest
+
+# CPU thread tuning defaults (overridable via k8s ConfigMap)
+ENV OMP_NUM_THREADS=4 \
+    MKL_NUM_THREADS=4 \
+    OPENBLAS_NUM_THREADS=4
+
+COPY requirements-tracking.txt /tmp/requirements-tracking.txt
+RUN pip install --no-cache-dir -r /tmp/requirements-tracking.txt
+
+# Copy tracking inference wrappers
+COPY inference_codes/ /workspace/inference_codes/
+# --- Commented Out: Fiji TrackMate trackers ---
+# COPY fiji_trackers/ /workspace/fiji_trackers/
+
+CMD ["python", "/workspace/server.py"]

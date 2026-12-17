@@ -1,20 +1,22 @@
 SHELL := /bin/bash
 export KUBECONFIG := /etc/rancher/k3s/k3s.yaml
 
-IMAGE_NAME     ?= biohub-pipeline:latest
-TARGET_QPS     ?= 4.0
-TEST_DATA_DIR  ?= /mnt/data/biohub_working/split_dataset/test
-DET_REPLICAS   ?= 2
-TRACK_REPLICAS ?= 2
+BASE_IMAGE      ?= biohub-base:latest
+DET_IMAGE       ?= biohub-detection:latest
+TRACK_IMAGE     ?= biohub-tracking:latest
+TARGET_QPS      ?= 4.0
+TEST_DATA_DIR   ?= /mnt/data/biohub_working/split_dataset/test
+DET_REPLICAS    ?= 2
+TRACK_REPLICAS  ?= 2
 
 .DEFAULT_GOAL := help
-.PHONY: help setup-fixes build deploy scale monitor load-gen run-all status clean-k8s clean-docker clean
+.PHONY: help setup-fixes build-base build-detection build-tracking build deploy restart scale monitor load-gen run-all status clean-k8s clean-docker clean
 
 help: ## Display this help message with all available targets
 	@echo "BioHub 2026 Pipeline Management Targets:"
 	@echo "----------------------------------------"
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
-	    awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-15s\033[0m %s\n", $$1, $$2}'
+	    awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2}'
 
 setup-fixes: ## Persist and apply all K3s, networking, DNS, and YAML fixes idempotently
 	@command -v socat >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq socat)
@@ -39,8 +41,19 @@ setup-fixes: ## Persist and apply all K3s, networking, DNS, and YAML fixes idemp
 	@if [ -f k8s/pipeline.yaml ]; then sed -i 's/clusterIP: None/type: ClusterIP/g' k8s/pipeline.yaml; fi
 	@echo "All host and K3s fixes verified."
 
-build: ## Build the Docker image (compiles pipeline.proto and packages server/load_gen)
-	docker build -t $(IMAGE_NAME) .
+build-base: ## Build shared CPU base image (gRPC, Zarr, NumPy/SciPy, server.py, load_gen.py)
+	@mkdir -p inference_codes
+	docker build -f Dockerfile.base -t $(BASE_IMAGE) .
+
+build-detection: ## Build detection image (CPU PyTorch + scikit-image)
+	@mkdir -p inference_codes
+	docker build -f Dockerfile.detection -t $(DET_IMAGE) .
+
+build-tracking: ## Build tracking image (networkx + tracksdata)
+	@mkdir -p inference_codes
+	docker build -f Dockerfile.tracking -t $(TRACK_IMAGE) .
+
+build: build-base build-detection build-tracking ## Build base, detection, and tracking Docker images
 
 deploy: setup-fixes ## Deploy detection, tracking, Prometheus, and Grafana to Kubernetes
 	kubectl apply -f k8s/pipeline.yaml
@@ -48,6 +61,11 @@ deploy: setup-fixes ## Deploy detection, tracking, Prometheus, and Grafana to Ku
 	kubectl rollout status deployment/cell-tracking --timeout=120s
 	kubectl rollout status deployment/prometheus --timeout=120s
 	kubectl rollout status deployment/grafana --timeout=120s
+
+restart: ## Restart detection and tracking pods to pick up newly rebuilt local images
+	kubectl rollout restart deployment/cell-detection deployment/cell-tracking
+	kubectl rollout status deployment/cell-detection --timeout=120s
+	kubectl rollout status deployment/cell-tracking --timeout=120s
 
 scale: ## Scale detection and tracking stages (e.g. make scale DET_REPLICAS=3 TRACK_REPLICAS=2)
 	./scale_stage.sh detection $(DET_REPLICAS)
@@ -65,9 +83,9 @@ monitor: ## Start Prometheus (9090) & Grafana (3000) port-forwards and verify sc
 
 load-gen: ## Run the open-loop load generator against the deployed Kubernetes services
 	@kubectl delete pod load-gen --ignore-not-found --wait=true
-	@kubectl run load-gen --image=$(IMAGE_NAME) --image-pull-policy=IfNotPresent \
+	@kubectl run load-gen --image=$(BASE_IMAGE) --image-pull-policy=IfNotPresent \
 	    --restart=Never \
-	    --overrides='{"spec":{"containers":[{"name":"load-gen","image":"$(IMAGE_NAME)","imagePullPolicy":"IfNotPresent","command":["python","/workspace/load_gen.py"],"env":[{"name":"GRPC_DNS_RESOLVER","value":"native"},{"name":"DETECTION_ADDR","value":"detection-service.default.svc.cluster.local:50051"},{"name":"TRACKING_ADDR","value":"tracking-service.default.svc.cluster.local:50051"},{"name":"TARGET_QPS","value":"$(TARGET_QPS)"},{"name":"TEST_DATA_DIR","value":"$(TEST_DATA_DIR)"}],"volumeMounts":[{"name":"data-vol","mountPath":"/mnt/data","readOnly":true}]}],"volumes":[{"name":"data-vol","hostPath":{"path":"/mnt/data","type":"Directory"}}]}}'
+	    --overrides='{"spec":{"containers":[{"name":"load-gen","image":"$(BASE_IMAGE)","imagePullPolicy":"IfNotPresent","command":["python","/workspace/load_gen.py"],"env":[{"name":"GRPC_DNS_RESOLVER","value":"native"},{"name":"DETECTION_ADDR","value":"detection-service.default.svc.cluster.local:50051"},{"name":"TRACKING_ADDR","value":"tracking-service.default.svc.cluster.local:50051"},{"name":"TARGET_QPS","value":"$(TARGET_QPS)"},{"name":"TEST_DATA_DIR","value":"$(TEST_DATA_DIR)"}],"volumeMounts":[{"name":"data-vol","mountPath":"/mnt/data","readOnly":true}]}],"volumes":[{"name":"data-vol","hostPath":{"path":"/mnt/data","type":"Directory"}}]}}'
 	@kubectl wait --for=condition=Ready pod/load-gen --timeout=60s || true
 	@kubectl logs -f load-gen
 

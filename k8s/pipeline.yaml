@@ -7,6 +7,8 @@ data:
   TRACKING_INFERENCE_CODE: "null"
   MAX_BATCH_SIZE: "4"
   BATCH_TIMEOUT: "2.0"
+  DETECTION_NUM_THREADS: "8"
+  TRACKING_NUM_THREADS: "4"
 ---
 # ================= DETECTION STAGE =================
 apiVersion: apps/v1
@@ -25,7 +27,7 @@ spec:
     spec:
       containers:
         - name: server
-          image: biohub-pipeline:latest
+          image: biohub-detection:latest
           imagePullPolicy: IfNotPresent
           command: ["python", "/workspace/server.py"]
           envFrom:
@@ -39,6 +41,21 @@ spec:
                 configMapKeyRef:
                   name: pipeline-config
                   key: DETECTION_INFERENCE_CODE
+            - name: OMP_NUM_THREADS
+              valueFrom:
+                configMapKeyRef:
+                  name: pipeline-config
+                  key: DETECTION_NUM_THREADS
+            - name: MKL_NUM_THREADS
+              valueFrom:
+                configMapKeyRef:
+                  name: pipeline-config
+                  key: DETECTION_NUM_THREADS
+            - name: TORCH_NUM_THREADS
+              valueFrom:
+                configMapKeyRef:
+                  name: pipeline-config
+                  key: DETECTION_NUM_THREADS
           ports:
             - containerPort: 50051
               name: grpc
@@ -46,12 +63,11 @@ spec:
               name: metrics
           resources:
             requests:
-              cpu: "1"
+              cpu: "2"
               memory: "4Gi"
             limits:
-              cpu: "2"
-              memory: "8Gi"
-              # Uncomment below once real GPU inference code is enabled (ensure replicas <= available GPUs):
+              memory: "16Gi"
+              # Uncomment below if GPU inference is ever enabled:
               # nvidia.com/gpu: 1
           volumeMounts:
             - name: data-vol
@@ -101,7 +117,7 @@ spec:
     spec:
       containers:
         - name: server
-          image: biohub-pipeline:latest
+          image: biohub-tracking:latest
           imagePullPolicy: IfNotPresent
           command: ["python", "/workspace/server.py"]
           envFrom:
@@ -115,6 +131,16 @@ spec:
                 configMapKeyRef:
                   name: pipeline-config
                   key: TRACKING_INFERENCE_CODE
+            - name: OMP_NUM_THREADS
+              valueFrom:
+                configMapKeyRef:
+                  name: pipeline-config
+                  key: TRACKING_NUM_THREADS
+            - name: MKL_NUM_THREADS
+              valueFrom:
+                configMapKeyRef:
+                  name: pipeline-config
+                  key: TRACKING_NUM_THREADS
           ports:
             - containerPort: 50051
               name: grpc
@@ -122,12 +148,11 @@ spec:
               name: metrics
           resources:
             requests:
-              cpu: "1"
+              cpu: "2"
               memory: "4Gi"
             limits:
-              cpu: "2"
               memory: "8Gi"
-              # Uncomment below once real GPU inference code is enabled:
+              # Uncomment below if GPU inference is ever enabled:
               # nvidia.com/gpu: 1
           volumeMounts:
             - name: data-vol
@@ -212,11 +237,11 @@ kind: Service
 metadata:
   name: prometheus
 spec:
-  selector:
-    app: prometheus
-  ports:
-    - port: 9090
-      targetPort: 9090
+    selector:
+      app: prometheus
+    ports:
+      - port: 9090
+        targetPort: 9090
 ---
 apiVersion: apps/v1
 kind: Deployment

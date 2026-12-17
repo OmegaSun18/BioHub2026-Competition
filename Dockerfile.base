@@ -1,0 +1,66 @@
+# Slim Python 3.12 image (~150 MB vs ~2.5+ GB CUDA image; Python 3.12 required for zarr==3.2.1)
+FROM python:3.12-slim
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1
+# ENV FIJI_PATH=/opt/Fiji.app \
+#     DISPLAY=:99
+
+# 1. Install minimal system utilities and OpenMP runtime (libgomp1 for CPU parallel math)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libgomp1 \
+    curl \
+    ca-certificates \
+    vim \
+    less \
+    htop \
+    && rm -rf /var/lib/apt/lists/*
+# --- Commented Out: Fiji / Xvfb GUI dependencies ---
+# RUN apt-get update && apt-get install -y --no-install-recommends \
+#     git wget unzip tmux xvfb libxrender1 libxtst6 libxi6 \
+#     && rm -rf /var/lib/apt/lists/*
+
+# --- Commented Out: Fiji Download & Unpack ---
+# RUN curl -fsSL https://downloads.imagej.net/fiji/latest/fiji-latest-linux64-jdk.zip -o /tmp/fiji.zip && \
+#     unzip -q /tmp/fiji.zip -d /opt && \
+#     rm /tmp/fiji.zip && \
+#     if [ -d "/opt/Fiji" ] && [ ! -d "/opt/Fiji.app" ]; then mv /opt/Fiji /opt/Fiji.app; fi
+
+WORKDIR /workspace
+
+# 2. Install shared base Python dependencies BEFORE copying code so Docker caches this layer
+COPY requirements-base.txt /tmp/requirements-base.txt
+RUN pip install --no-cache-dir -r /tmp/requirements-base.txt
+
+# --- Commented Out: Java 21 / TrackMate JVM Pre-warm ---
+# RUN python -c "\
+# import scyjava, imagej; \
+# scyjava.config.set_java_constraints(fetch=True, vendor='zulu', version='21'); \
+# scyjava.config.add_option('-Djava.awt.headless=true'); \
+# ij = imagej.init('/opt/Fiji.app', mode='headless'); \
+# TrackMate = scyjava.jimport('fiji.plugin.trackmate.TrackMate'); \
+# print('Fiji version:', ij.getVersion(), '| TrackMate loaded:', TrackMate)"
+
+# 3. Create mount points & inference_codes directory
+RUN mkdir -p /kaggle/input/biohub-cell-tracking-during-development /kaggle/working /workspace/inference_codes
+
+# 4. Copy and compile gRPC proto definitions
+COPY proto/ /workspace/proto/
+RUN python -m grpc_tools.protoc \
+    -I/workspace/proto \
+    --python_out=/workspace \
+    --grpc_python_out=/workspace \
+    /workspace/proto/pipeline.proto
+
+# 5. Copy model server and load generator last for instant rebuilds
+COPY server.py load_gen.py /workspace/
+
+# --- Commented Out: Xvfb Background Entrypoint ---
+# RUN printf '#!/bin/bash\nXvfb :99 -screen 0 1024x768x24 >/dev/null 2>&1 &\nexec "$@"\n' > /usr/local/bin/entrypoint.sh && \
+#     chmod +x /usr/local/bin/entrypoint.sh
+# ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+
+EXPOSE 50051 8000
+
+CMD ["python", "/workspace/server.py"]

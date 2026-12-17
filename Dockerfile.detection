@@ -1,0 +1,17 @@
+FROM biohub-base:latest
+
+# CPU thread tuning defaults (overridable via k8s ConfigMap)
+ENV OMP_NUM_THREADS=8 \
+    MKL_NUM_THREADS=8 \
+    OPENBLAS_NUM_THREADS=8 \
+    TORCH_NUM_THREADS=8
+
+COPY requirements-detection.txt /tmp/requirements-detection.txt
+RUN pip install --no-cache-dir -r /tmp/requirements-detection.txt
+
+# Copy detection inference wrappers
+COPY inference_codes/ /workspace/inference_codes/
+# --- Commented Out: Fiji detectors ---
+# COPY fiji_detectors/ /workspace/fiji_detectors/
+
+CMD ["python", "/workspace/server.py"]

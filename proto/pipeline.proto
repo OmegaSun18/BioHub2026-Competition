@@ -1,25 +1,53 @@
 syntax = "proto3";
-package biohub;
 
-message VideoRequest {
-    string zarr_path = 1;
-}
-
-message DetectionResponse {
-    string zarr_path = 1;
-    string detection_output_path = 2;
-}
-
-message TrackingResponse {
-    string zarr_path = 1;
-    string tracking_output_path = 2;
-    bool assertion_passed = 3;
-}
+package pipeline;
 
 service CellDetection {
-    rpc Detect(VideoRequest) returns (DetectionResponse) {}
+  rpc Detect (DetectRequest) returns (DetectResponse);
 }
 
 service CellTracking {
-    rpc Track(DetectionResponse) returns (TrackingResponse) {}
+  rpc Track (TrackRequest) returns (TrackResponse);
+}
+
+message DetectRequest {
+  string run_id = 1;
+  string video_id = 2;
+  string zarr_path = 3;
+  int32 t = 4;
+  int32 total_frames = 5;
+  repeated int32 frame_indices = 6; // clamped [t_prev, t, t_next]
+}
+
+message DetectResponse {
+  string run_id = 1;
+  string video_id = 2;
+  int32 t = 3;
+  int32 total_frames = 4;
+  string det_shard_path = 5;
+  string feat_shard_path = 6;
+  int32 num_detections = 7;
+  bool dup_frame = 8;
+}
+
+message TrackRequest {
+  string run_id = 1;
+  string video_id = 2;
+  int32 total_frames = 3;
+  string det_shard_dir = 4;
+  string feat_shard_dir = 5;
+}
+
+message TrackResponse {
+  string run_id = 1;
+  string video_id = 2;
+  string geff_path = 3;
+  int32 num_nodes = 4;
+  int32 num_edges = 5;
+  double read_s = 6;
+  double link_s = 7;
+  double assemble_s = 8;
+  double track_s = 9;
+  double write_s = 10;
+  string timing_json_path = 11;
 }

@@ -10,6 +10,14 @@ from prometheus_client import start_http_server, Counter, Histogram, Gauge
 import pipeline_pb2
 import pipeline_pb2_grpc
 
+# Configure PyTorch intra-op CPU threads if torch is installed in this container
+try:
+    import torch
+    _torch_threads = int(os.environ.get("TORCH_NUM_THREADS", os.cpu_count() or 4))
+    torch.set_num_threads(_torch_threads)
+except ImportError:
+    pass
+
 # --- Prometheus Metrics ---
 REQ_COUNT = Counter('request_count_total', 'Total video requests processed', ['stage'])
 LATENCY = Histogram(
@@ -42,17 +50,18 @@ class BatchingServer:
         threading.Thread(target=self._process_batches, daemon=True).start()
 
     def _load_inference_code(self):
-        """Load module from inference_codes, fiji_detectors, or fiji_trackers; default to None."""
+        """Load module from inference_codes; default to None (null passthrough mode)."""
         if not self.inference_code or self.inference_code.lower() in {"null", "none"}:
             print(f"[{self.stage}] INFERENCE_CODE is unset/null. Running in null passthrough mode.")
             self.model_module = None
             self.model = None
             return
 
-        stage_pkg = "fiji_detectors" if self.stage == "detection" else "fiji_trackers"
+        # --- Commented Out: Fiji detector/tracker module lookup ---
+        # stage_pkg = "fiji_detectors" if self.stage == "detection" else "fiji_trackers"
         candidate_modules = [
             f"inference_codes.{self.inference_code}",
-            f"{stage_pkg}.{self.inference_code}",
+            # f"{stage_pkg}.{self.inference_code}",
             self.inference_code,
         ]
 
