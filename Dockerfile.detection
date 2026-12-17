@@ -1,17 +1,21 @@
 FROM biohub-base:latest
 
-# CPU thread tuning defaults (overridable via k8s ConfigMap)
-ENV OMP_NUM_THREADS=8 \
-    MKL_NUM_THREADS=8 \
-    OPENBLAS_NUM_THREADS=8 \
-    TORCH_NUM_THREADS=8
+RUN pip install --index-url https://download.pytorch.org/whl/cpu torch
 
 COPY requirements-detection.txt /tmp/requirements-detection.txt
-RUN pip install --no-cache-dir -r /tmp/requirements-detection.txt
+RUN pip install -r /tmp/requirements-detection.txt \
+    && rm -f /tmp/requirements-detection.txt
 
-# Copy detection inference wrappers
-COPY inference_codes/ /workspace/inference_codes/
-# --- Commented Out: Fiji detectors ---
-# COPY fiji_detectors/ /workspace/fiji_detectors/
+# Minimal biohub package (includes registry.py, constants.py, config.py, infer.py,
+# data/{io,norm}.py, features/{builders,filters}.py, plus model defs imported by infer.py)
+COPY biohub/ /app/biohub/
+COPY inference_codes/detect_unet.py /app/inference_codes/detect_unet.py
 
-CMD ["python", "/workspace/server.py"]
+RUN python -c "\
+import yaml, torch, minio, zarr, pyarrow, scipy; \
+import biohub.infer, biohub.config, biohub.constants, biohub.registry; \
+import biohub.data.io, biohub.data.norm; \
+import biohub.features.builders, biohub.features.filters; \
+print('detection image OK')"
+
+CMD ["python", "/app/server.py"]

@@ -1,16 +1,17 @@
 FROM biohub-base:latest
 
-# CPU thread tuning defaults (overridable via k8s ConfigMap)
-ENV OMP_NUM_THREADS=4 \
-    MKL_NUM_THREADS=4 \
-    OPENBLAS_NUM_THREADS=4
-
 COPY requirements-tracking.txt /tmp/requirements-tracking.txt
-RUN pip install --no-cache-dir -r /tmp/requirements-tracking.txt
+RUN pip install -r /tmp/requirements-tracking.txt \
+    && rm -f /tmp/requirements-tracking.txt
 
-# Copy tracking inference wrappers
-COPY inference_codes/ /workspace/inference_codes/
-# --- Commented Out: Fiji TrackMate trackers ---
-# COPY fiji_trackers/ /workspace/fiji_trackers/
+COPY biohub_tracker/tracker/ /app/tracker/
+COPY inference_codes/track_kalman_v4.py /app/inference_codes/track_kalman_v4.py
 
-CMD ["python", "/workspace/server.py"]
+RUN python -c "\
+import importlib.metadata, polars, geff, scipy, pandas, pyarrow, minio, zarr; \
+import tracker.cli, tracker.graphio, tracker.link, tracker.score; \
+tv = importlib.metadata.version('tracksdata'); \
+assert tv == '0.1.0rc12', f'Bad tracksdata version: {tv}'; \
+print(f'tracking image OK: tracksdata={tv}')"
+
+CMD ["python", "/app/server.py"]

@@ -1,0 +1,82 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: load-gen
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        job-name: load-gen
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: load-gen
+          image: biohub-base:latest
+          imagePullPolicy: Never
+          command: ["python", "/app/load_gen.py"]
+          env:
+            - name: DETECTION_ADDR
+              value: "dns:///cell-detection:50051"
+            - name: TRACKING_ADDR
+              value: "dns:///cell-tracking:50051"
+            - name: DATA_ROOT
+              value: "/mnt/data/biohub_working/split_dataset/test"
+            - name: OUTPUT_ROOT
+              valueFrom:
+                configMapKeyRef:
+                  name: pipeline-config
+                  key: OUTPUT_ROOT
+            - name: NUM_VIDEOS
+              value: "3"
+            - name: SAMPLE_SEED
+              value: "8001"
+            - name: DET_MODEL_NAME
+              valueFrom:
+                configMapKeyRef:
+                  name: pipeline-config
+                  key: DET_MODEL_NAME
+            - name: DET_MODEL_VERSION
+              valueFrom:
+                configMapKeyRef:
+                  name: pipeline-config
+                  key: DET_MODEL_VERSION
+            - name: TRK_VARIANT
+              valueFrom:
+                configMapKeyRef:
+                  name: pipeline-config
+                  key: TRK_MODEL_VERSION
+            - name: EVAL_VENV_PYTHON
+              value: "/opt/eval-venv/bin/python"
+            - name: EVAL_SCRIPT_PATH
+              value: "/opt/eval/evaluate_all.py"
+            - name: OMP_NUM_THREADS
+              value: "1"
+            - name: OPENBLAS_NUM_THREADS
+              value: "1"
+            - name: MKL_NUM_THREADS
+              value: "1"
+            - name: NUMEXPR_NUM_THREADS
+              value: "1"
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              cpu: "1"
+              memory: "2Gi"
+          volumeMounts:
+            - name: test-data
+              mountPath: /mnt/data/biohub_working/split_dataset/test
+              readOnly: true
+            - name: pipeline-outputs
+              mountPath: /mnt/data/pipeline_outputs
+      volumes:
+        - name: test-data
+          hostPath:
+            path: /mnt/data/biohub_working/split_dataset/test
+            type: Directory
+        - name: pipeline-outputs
+          hostPath:
+            path: /mnt/data/pipeline_outputs
+            type: DirectoryOrCreate

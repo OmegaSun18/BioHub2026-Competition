@@ -1,13 +1,1 @@
-# CPU-Only PyTorch (avoids ~2.5 GB CUDA/cuDNN downloads)
---extra-index-url https://download.pytorch.org/whl/cpu
-torch
-
-# Image Morphology (required for temporal_diff+erode@small)
-scikit-image==0.25.2
-
-# --- Commented Out: GPU / StarDist / TensorFlow (unused tonight) ---
-# cupy-cuda12x>=13.0.0
-# stardist==0.9.2
-# csbdeep==0.8.2
-# tensorflow==2.20.0
-# tf-keras==2.20.0
+pyyaml

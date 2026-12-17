@@ -1,8 +1,3 @@
-# Graph & Tracking Libraries for Custom Python Kalman Trackers
-networkx>=3.2
 tracksdata==0.1.0rc12
-
-# --- Commented Out: Headless Fiji / TrackMate Bridge (unused tonight) ---
-# pyimagej>=1.5.0
-# scyjava>=1.10.0
-# JPype1==1.5.2
+polars
+geff

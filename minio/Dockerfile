@@ -1,37 +1,30 @@
-# Stage 1: Install the official MinIO Python SDK into an isolated virtual environment
-FROM cgr.dev/chainguard/python:latest-dev AS builder
+FROM cgr.dev/chainguard/minio:latest AS minio-bin
 
-USER root
-WORKDIR /build
-RUN python -m venv /opt/venv && \
-    /opt/venv/bin/pip install --no-cache-dir --upgrade pip && \
-    /opt/venv/bin/pip install --no-cache-dir "minio>=7.2.0" && \
-    chown -R 65532:65532 /opt/venv
+FROM python:3.12-slim
 
-# Stage 2: Combine Chainguard's zero-CVE distroless Python runtime + MinIO server binary
-FROM cgr.dev/chainguard/python:latest
+ENV PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1
 
-# Copy the MinIO server binary directly from cgr.dev/chainguard/minio:latest
-COPY --from=cgr.dev/chainguard/minio:latest /usr/bin/minio /usr/bin/minio
+COPY --from=minio-bin /usr/bin/minio /usr/local/bin/minio
 
-# Copy the Python virtual environment with the `minio` SDK
-COPY --from=builder --chown=65532:65532 /opt/venv /opt/venv
+RUN pip install "minio>=7.2.0" pyyaml
 
-# Default MinIO credentials & bucket configuration (override at `docker run` via -e)
-ENV PATH="/opt/venv/bin:/usr/bin:/bin" \
-    PYTHONUNBUFFERED=1 \
-    MINIO_ROOT_USER="biohubadmin" \
-    MINIO_ROOT_PASSWORD="biohub-minio-secret-key-2026" \
-    MINIO_BUCKET="model-registry" \
-    MINIO_DATA_DIR="/data" \
-    MINIO_API_PORT="9000" \
-    MINIO_CONSOLE_PORT="9001"
+RUN groupadd -g 65532 minio \
+    && useradd -u 65532 -g 65532 -m -s /bin/sh minio \
+    && mkdir -p /app /data \
+    && chown -R 65532:65532 /app /data
 
 WORKDIR /app
-COPY --chown=65532:65532 load_models.py /app/load_models.py
 
-# Expose S3 API port (9000) for model downloads and Web Console port (9001)
+COPY load_models.py /app/load_models.py
+COPY tracker_v4_config.json /app/tracker_v4_config.json
+COPY entrypoint.sh /app/entrypoint.sh
+
+RUN chmod +x /app/entrypoint.sh \
+    && chown -R 65532:65532 /app
+
+USER 65532:65532
+
 EXPOSE 9000 9001
 
-# Launch MinIO server, wait until healthy, upload all 20 models, and keep MinIO running
-ENTRYPOINT ["/opt/venv/bin/python", "/app/load_models.py"]
+ENTRYPOINT ["/app/entrypoint.sh"]
