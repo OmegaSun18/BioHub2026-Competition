@@ -158,19 +158,26 @@ def _empty_feat_df() -> pd.DataFrame:
 
 
 def _parse_peaks(peaks: Any) -> tuple[np.ndarray, np.ndarray]:
-    """Parse centroid_peaks output into (coords [N, 3] int64, scores [N] float64).
-
-    VERIFY against your local biohub/infer.py: confirm centroid_peaks returns (N, 4) [z, y, x, score].
-    """
-    arr = np.asarray(peaks)
-    if arr.size == 0:
-        return np.zeros((0, 3), dtype=np.int64), np.zeros((0,), dtype=np.float64)
-    if arr.ndim != 2 or arr.shape[1] != 4:
+    """Parse centroid_peaks output (voxel_idx [N, 3], scores [N]) into (int64, float64)."""
+    if not isinstance(peaks, tuple) or len(peaks) != 2:
         raise ValueError(
-            f"Unexpected centroid_peaks output shape {arr.shape}; expected (N, 4) [z, y, x, score]."
+            f"Expected centroid_peaks to return a 2-tuple (coords, scores), got {type(peaks).__name__}."
         )
-    coords = np.rint(arr[:, :3]).astype(np.int64)
-    scores = arr[:, 3].astype(np.float64)
+    raw_coords, raw_scores = peaks
+    coords_arr = np.asarray(raw_coords)
+    scores_arr = np.asarray(raw_scores)
+    if coords_arr.size == 0 and scores_arr.size == 0:
+        return np.zeros((0, 3), dtype=np.int64), np.zeros((0,), dtype=np.float64)
+    if coords_arr.ndim != 2 or coords_arr.shape[1] != 3:
+        raise ValueError(
+            f"Unexpected centroid_peaks coords shape {coords_arr.shape}; expected (N, 3)."
+        )
+    if scores_arr.ndim != 1 or scores_arr.shape[0] != coords_arr.shape[0]:
+        raise ValueError(
+            f"Unexpected centroid_peaks scores shape {scores_arr.shape} for {coords_arr.shape[0]} coords; expected (N,)."
+        )
+    coords = np.rint(coords_arr).astype(np.int64)
+    scores = scores_arr.astype(np.float64)
     return coords, scores
 
 
@@ -214,11 +221,11 @@ class UNetTemporalDiffErodeDetector:
         _assert_cfg_equal(self.yaml_cfg["features"], ck["cfg"]["features"], "features")
         del ck
 
-        # VERIFY against your local biohub/infer.py: confirm return tuple order (model, builder, cfg)
+        # load_checkpoint returns (model, cfg, builder)
         loaded = load_checkpoint(str(weights_path), device="cpu")
-        self.model, self.builder, self.cfg = loaded[0], loaded[1], loaded[2]
+        self.model, self.cfg, self.builder = loaded[0], loaded[1], loaded[2]
         self.model.eval()
-        self.fc = self.builder.fc
+        self.fc = self.cfg.features
 
         # Locked architecture / feature-contract assertions for temporal_diff+erode@small
         assert self.fc.kind == "temporal_diff", f"Expected kind='temporal_diff', got {self.fc.kind!r}"
@@ -311,7 +318,7 @@ class UNetTemporalDiffErodeDetector:
         assert x.shape[1] == 5, f"Expected 5 input channels, got {x.shape[1]}"
 
         with torch.inference_mode():
-            heat = torch.sigmoid(self.model(x))[0, 0].float().cpu().numpy()
+            heat = torch.sigmoid(self.model(x))[0, 0].float().cpu()
         del x
 
         peaks = centroid_peaks(heat, self.eval_floor, self.eval_nms, self.eval_dup_um)

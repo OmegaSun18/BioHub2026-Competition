@@ -14,7 +14,7 @@ build:
 	docker build -t $(DET_IMAGE) -f Dockerfile.detection .
 	docker build -t $(TRK_IMAGE) -f Dockerfile.tracking .
 	$(MAKE) -C $(MINIO_DIR) build-minio
-	$(MAKE) import-k3s
+	# $(MAKE) import-k3s  # skipped: K3s uses docker: true
 
 import-k3s:
 	@echo "[k3s] Importing local Docker images into containerd..."
@@ -71,9 +71,19 @@ load-gen:
 		sleep 1; \
 	done
 	kubectl logs -f job/load-gen
-	@SUCCEEDED=$$(kubectl get job load-gen -o jsonpath='{.status.succeeded}' 2>/dev/null || echo '0'); \
-	if [ "$$SUCCEEDED" != "1" ]; then \
-		echo "[load-gen] ERROR: Job did not succeed (succeeded=$${SUCCEEDED:-0})." >&2; \
+	@echo "[load-gen] Waiting for Job status to settle..."
+	@SUCCEEDED=0; FAILED=0; ACTIVE=0; \
+	for i in $$(seq 1 60); do \
+		SUCCEEDED=$$(kubectl get job load-gen -o jsonpath='{.status.succeeded}' 2>/dev/null || echo ''); \
+		FAILED=$$(kubectl get job load-gen -o jsonpath='{.status.failed}' 2>/dev/null || echo ''); \
+		ACTIVE=$$(kubectl get job load-gen -o jsonpath='{.status.active}' 2>/dev/null || echo ''); \
+		if [ "$${SUCCEEDED:-0}" = "1" ] || [ "$${FAILED:-0}" -ge 1 ]; then \
+			break; \
+		fi; \
+		sleep 1; \
+	done; \
+	if [ "$${SUCCEEDED:-0}" != "1" ]; then \
+		echo "[load-gen] ERROR: Job did not succeed (succeeded=$${SUCCEEDED:-0}, failed=$${FAILED:-0}, active=$${ACTIVE:-0})." >&2; \
 		kubectl describe job load-gen >&2 || true; \
 		exit 1; \
 	fi

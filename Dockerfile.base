@@ -21,7 +21,7 @@ RUN git clone --depth 1 \
     https://github.com/royerlab/kaggle-cell-tracking-competition.git \
     /opt/kaggle-cell-tracking-competition
 
-# Isolated evaluation venv (numpy>=1.26.4,<2.1.0, CPU-only torch, tracksdata==0.1.0rc12)
+# Isolated evaluation venv (numpy between 1.26.4 and 2.1.0, CPU-only torch, tracking-cellmot's tracksdata)
 RUN python -m venv /opt/eval-venv \
     && /opt/eval-venv/bin/pip install --upgrade pip \
     && /opt/eval-venv/bin/pip install --index-url https://download.pytorch.org/whl/cpu torch \
@@ -32,7 +32,6 @@ RUN python -m venv /opt/eval-venv \
         /opt/kaggle-cell-tracking-competition \
         "numpy>=1.26.4,<2.1.0" \
         zarr \
-        tracksdata==0.1.0rc12 \
         geff \
         polars \
         scipy \
@@ -42,12 +41,12 @@ RUN python -m venv /opt/eval-venv \
 
 # Fail build loudly if eval-venv or official scripts are missing/misaligned
 RUN /opt/eval-venv/bin/python -c "\
-import importlib.metadata, pathlib, numpy, zarr, tracksdata, geff, polars, scipy, pandas, tracking_cellmot; \
+import importlib.metadata, pathlib, numpy, zarr, tracksdata, tracksdata.graph, geff, polars, scipy, pandas, tracking_cellmot; \
 from numpy.lib import NumpyVersion; \
 v = NumpyVersion(numpy.__version__); \
 assert NumpyVersion('1.26.4') <= v < NumpyVersion('2.1.0'), f'Bad numpy version: {numpy.__version__}'; \
 tv = importlib.metadata.version('tracksdata'); \
-assert tv == '0.1.0rc12', f'Bad tracksdata version: {tv}'; \
+assert hasattr(tracksdata.graph.IndexedRXGraph, 'from_geff'), 'Missing IndexedRXGraph.from_geff'; \
 repo = pathlib.Path('/opt/kaggle-cell-tracking-competition'); \
 assert (repo / 'scripts' / 'csv_to_geffs.py').is_file(), 'Missing scripts/csv_to_geffs.py'; \
 assert (repo / 'scripts' / 'evaluate.py').is_file(), 'Missing scripts/evaluate.py'; \
