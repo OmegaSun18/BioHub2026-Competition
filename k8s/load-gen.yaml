@@ -1,0 +1,121 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: load-gen
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        job-name: load-gen
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: load-gen
+          image: biohub-base:latest
+          imagePullPolicy: Never
+          command: ["python", "/app/load_gen.py"]
+          env:
+            - name: DETECTION_ADDR
+              value: "dns:///cell-detection:50051"
+            - name: TRACKING_ADDR
+              value: "dns:///cell-tracking:50051"
+            - name: GRPC_DNS_RESOLVER
+              value: "native"
+            - name: DATA_ROOT
+              value: "/mnt/data/biohub_working/split_dataset/test"
+            - name: OUTPUT_ROOT
+              valueFrom:
+                configMapKeyRef:
+                  name: pipeline-config
+                  key: OUTPUT_ROOT
+            - name: WINDOW_SIZE
+              valueFrom:
+                configMapKeyRef:
+                  name: pipeline-config
+                  key: WINDOW_SIZE
+            - name: TRACK_WINDOW_SIZE
+              valueFrom:
+                configMapKeyRef:
+                  name: pipeline-config
+                  key: TRACK_WINDOW_SIZE
+            - name: DET_MODEL_NAME
+              valueFrom:
+                configMapKeyRef:
+                  name: pipeline-config
+                  key: DET_MODEL_NAME
+            - name: DET_MODEL_VERSION
+              valueFrom:
+                configMapKeyRef:
+                  name: pipeline-config
+                  key: DET_MODEL_VERSION
+            - name: TRK_VARIANT
+              valueFrom:
+                configMapKeyRef:
+                  name: pipeline-config
+                  key: TRK_MODEL_VERSION
+            # --- Phase 1 / T3 / T4 Load Controls ---
+            - name: DISPATCH_MODE
+              value: "trace"     # closed_loop | poisson | trace
+            - name: WINDOW_ORDER
+              value: "by_video"        # by_video | shuffled
+            - name: DETECT_CONCURRENCY
+              value: "1"               # used only in closed_loop
+            - name: ARRIVAL_RATE_WPS
+              value: "0.02125"            # used only in poisson
+            - name: POISSON_SEED
+              value: "8001"
+            - name: MAX_WINDOWS
+              value: "0"               # 0 = all windows of selected videos
+            - name: WARMUP_WINDOWS
+              value: "0"
+            - name: RUN_TRACKING
+              value: "true"
+            - name: SLO_TARGET_S
+              value: "156.0"            # adjust after L0 calibration
+            - name: GRPC_RPC_TIMEOUT_S
+              value: "1800"
+            - name: TRACE_IN_PATH
+              value: "/mnt/data/pipeline_outputs/traces/ramp_trace.csv"
+            - name: TRACE_OUT_PATH
+              value: ""
+            - name: NUM_VIDEOS
+              value: "1"
+            - name: SAMPLE_SEED
+              value: "8001"
+            - name: VIDEO_NAMES
+              value: ""                # comma-separated override to pin videos
+            - name: EVAL_VENV_PYTHON
+              value: "/opt/eval-venv/bin/python"
+            - name: EVAL_SCRIPT_PATH
+              value: "/opt/eval/evaluate_all.py"
+            - name: OMP_NUM_THREADS
+              value: "1"
+            - name: OPENBLAS_NUM_THREADS
+              value: "1"
+            - name: MKL_NUM_THREADS
+              value: "1"
+            - name: NUMEXPR_NUM_THREADS
+              value: "1"
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              cpu: "1"
+              memory: "2Gi"
+          volumeMounts:
+            - name: test-data
+              mountPath: /mnt/data/biohub_working/split_dataset/test
+              readOnly: true
+            - name: pipeline-outputs
+              mountPath: /mnt/data/pipeline_outputs
+      volumes:
+        - name: test-data
+          hostPath:
+            path: /mnt/data/biohub_working/split_dataset/test
+            type: Directory
+        - name: pipeline-outputs
+          hostPath:
+            path: /mnt/data/pipeline_outputs
+            type: DirectoryOrCreate

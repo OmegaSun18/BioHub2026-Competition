@@ -1,0 +1,20 @@
+{
+  "name": "tracker",
+  "version": "v4",
+  "variant": "v4",
+  "feats": ["dog", "raw", "erode"],
+  "thr": 0.05,
+  "c_div": 9.5,
+  "c_birth": 10.0,
+  "c_death": 10.0,
+  "w_app": 1.0,
+  "app_sigma": 0.5,
+  "app_cap": 9.0,
+  "sigma_m": [1.2, 1.0, 1.0],
+  "sigma_a": 0.5,
+  "sigma_v0": 2.0,
+  "sigma_div": 4.0,
+  "gate": 25.0,
+  "gate_div": 25.0,
+  "allow_division": true
+}

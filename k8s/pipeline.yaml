@@ -3,18 +3,36 @@ kind: ConfigMap
 metadata:
   name: pipeline-config
 data:
-  DETECTION_INFERENCE_CODE: "null"
-  TRACKING_INFERENCE_CODE: "null"
-  MAX_BATCH_SIZE: "4"
-  BATCH_TIMEOUT: "2.0"
+  MAX_BATCH_SIZE: "1"
+  BATCH_TIMEOUT: "0.05"
+  MINIO_ENDPOINT: "172.17.0.1:9000"
+  MINIO_BUCKET: "model-registry"
+  MINIO_SECURE: "false"
+  DET_MODEL_NAME: "temporal_diff+erode"
+  DET_MODEL_VERSION: "small"
+  TRK_MODEL_NAME: "tracker"
+  TRK_MODEL_VERSION: "v4"
+  OUTPUT_ROOT: "/mnt/data/pipeline_outputs"
+  MODEL_CACHE_DIR: "/tmp/models"
+  WINDOW_SIZE: "1"
+  TRACK_WINDOW_SIZE: "full"
+  SHARD_BARRIER_TIMEOUT_S: "1800"
 ---
-# ================= DETECTION STAGE =================
+apiVersion: v1
+kind: Secret
+metadata:
+  name: minio-credentials
+type: Opaque
+stringData:
+  MINIO_ACCESS_KEY: "minioadmin"
+  MINIO_SECRET_KEY: "minioadmin"
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: cell-detection
 spec:
-  replicas: 2
+  replicas: 1
   selector:
     matchLabels:
       app: cell-detection
@@ -23,57 +41,144 @@ spec:
       labels:
         app: cell-detection
     spec:
+      terminationGracePeriodSeconds: 135
       containers:
-        - name: server
-          image: biohub-pipeline:latest
-          imagePullPolicy: IfNotPresent
-          command: ["python", "/workspace/server.py"]
-          envFrom:
-            - configMapRef:
-                name: pipeline-config
+        - name: cell-detection
+          image: biohub-detection:latest
+          imagePullPolicy: Never
+          ports:
+            - name: grpc
+              containerPort: 50051
+            - name: metrics
+              containerPort: 8000
           env:
-            - name: STAGE_TYPE
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: SERVICE_TYPE
               value: "detection"
             - name: INFERENCE_CODE
+              value: "/app/inference_codes/detect_unet.py"
+            - name: GRPC_PORT
+              value: "50051"
+            - name: METRICS_PORT
+              value: "8000"
+            - name: GRPC_MAX_WORKERS
+              value: "64"
+            - name: GRPC_SHUTDOWN_GRACE_S
+              value: "120"
+            - name: MAX_BATCH_SIZE
               valueFrom:
                 configMapKeyRef:
                   name: pipeline-config
-                  key: DETECTION_INFERENCE_CODE
-          ports:
-            - containerPort: 50051
-              name: grpc
-            - containerPort: 8000
-              name: metrics
+                  key: MAX_BATCH_SIZE
+            - name: BATCH_TIMEOUT
+              valueFrom:
+                configMapKeyRef:
+                  name: pipeline-config
+                  key: BATCH_TIMEOUT
+            - name: MINIO_ENDPOINT
+              valueFrom:
+                configMapKeyRef:
+                  name: pipeline-config
+                  key: MINIO_ENDPOINT
+            - name: MINIO_BUCKET
+              valueFrom:
+                configMapKeyRef:
+                  name: pipeline-config
+                  key: MINIO_BUCKET
+            - name: MINIO_SECURE
+              valueFrom:
+                configMapKeyRef:
+                  name: pipeline-config
+                  key: MINIO_SECURE
+            - name: MODEL_NAME
+              valueFrom:
+                configMapKeyRef:
+                  name: pipeline-config
+                  key: DET_MODEL_NAME
+            - name: MODEL_VERSION
+              valueFrom:
+                configMapKeyRef:
+                  name: pipeline-config
+                  key: DET_MODEL_VERSION
+            - name: OUTPUT_ROOT
+              valueFrom:
+                configMapKeyRef:
+                  name: pipeline-config
+                  key: OUTPUT_ROOT
+            - name: MODEL_CACHE_DIR
+              valueFrom:
+                configMapKeyRef:
+                  name: pipeline-config
+                  key: MODEL_CACHE_DIR
+            - name: MINIO_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: minio-credentials
+                  key: MINIO_ACCESS_KEY
+            - name: MINIO_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: minio-credentials
+                  key: MINIO_SECRET_KEY
+            - name: OMP_NUM_THREADS
+              value: "1"
+            - name: MKL_NUM_THREADS
+              value: "1"
+            - name: OPENBLAS_NUM_THREADS
+              value: "1"
+            - name: NUMEXPR_NUM_THREADS
+              value: "1"
+            - name: TORCH_NUM_THREADS
+              value: "1"
+            - name: TORCH_INTEROP_THREADS
+              value: "1"
           resources:
             requests:
               cpu: "1"
-              memory: "4Gi"
+              memory: "2Gi"
             limits:
-              cpu: "2"
-              memory: "8Gi"
-              # Uncomment below once real GPU inference code is enabled (ensure replicas <= available GPUs):
-              # nvidia.com/gpu: 1
+              cpu: "1"
+              memory: "4Gi"
+          readinessProbe:
+            tcpSocket:
+              port: 50051
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            failureThreshold: 24
+          livenessProbe:
+            tcpSocket:
+              port: 50051
+            initialDelaySeconds: 60
+            periodSeconds: 15
           volumeMounts:
-            - name: data-vol
-              mountPath: /mnt/data
-            - name: dshm
-              mountPath: /dev/shm
+            - name: test-data
+              mountPath: /mnt/data/biohub_working/split_dataset/test
+              readOnly: true
+            - name: pipeline-outputs
+              mountPath: /mnt/data/pipeline_outputs
+            - name: model-cache
+              mountPath: /tmp/models
       volumes:
-        - name: data-vol
+        - name: test-data
           hostPath:
-            path: /mnt/data
+            path: /mnt/data/biohub_working/split_dataset/test
             type: Directory
-        - name: dshm
-          emptyDir:
-            medium: Memory
-            sizeLimit: "4Gi"
+        - name: pipeline-outputs
+          hostPath:
+            path: /mnt/data/pipeline_outputs
+            type: DirectoryOrCreate
+        - name: model-cache
+          emptyDir: {}
 ---
 apiVersion: v1
 kind: Service
 metadata:
-  name: detection-service
+  name: cell-detection
 spec:
-  type: ClusterIP
+  clusterIP: None
   selector:
     app: cell-detection
   ports:
@@ -84,13 +189,12 @@ spec:
       port: 8000
       targetPort: 8000
 ---
-# ================= TRACKING STAGE =================
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: cell-tracking
 spec:
-  replicas: 2
+  replicas: 1
   selector:
     matchLabels:
       app: cell-tracking
@@ -99,57 +203,144 @@ spec:
       labels:
         app: cell-tracking
     spec:
+      terminationGracePeriodSeconds: 135
       containers:
-        - name: server
-          image: biohub-pipeline:latest
-          imagePullPolicy: IfNotPresent
-          command: ["python", "/workspace/server.py"]
-          envFrom:
-            - configMapRef:
-                name: pipeline-config
+        - name: cell-tracking
+          image: biohub-tracking:latest
+          imagePullPolicy: Never
+          ports:
+            - name: grpc
+              containerPort: 50051
+            - name: metrics
+              containerPort: 8000
           env:
-            - name: STAGE_TYPE
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: SERVICE_TYPE
               value: "tracking"
             - name: INFERENCE_CODE
+              value: "/app/inference_codes/track_kalman_v4.py"
+            - name: GRPC_PORT
+              value: "50051"
+            - name: METRICS_PORT
+              value: "8000"
+            - name: GRPC_MAX_WORKERS
+              value: "64"
+            - name: GRPC_SHUTDOWN_GRACE_S
+              value: "120"
+            - name: MAX_BATCH_SIZE
               valueFrom:
                 configMapKeyRef:
                   name: pipeline-config
-                  key: TRACKING_INFERENCE_CODE
-          ports:
-            - containerPort: 50051
-              name: grpc
-            - containerPort: 8000
-              name: metrics
+                  key: MAX_BATCH_SIZE
+            - name: BATCH_TIMEOUT
+              valueFrom:
+                configMapKeyRef:
+                  name: pipeline-config
+                  key: BATCH_TIMEOUT
+            - name: MINIO_ENDPOINT
+              valueFrom:
+                configMapKeyRef:
+                  name: pipeline-config
+                  key: MINIO_ENDPOINT
+            - name: MINIO_BUCKET
+              valueFrom:
+                configMapKeyRef:
+                  name: pipeline-config
+                  key: MINIO_BUCKET
+            - name: MINIO_SECURE
+              valueFrom:
+                configMapKeyRef:
+                  name: pipeline-config
+                  key: MINIO_SECURE
+            - name: MODEL_NAME
+              valueFrom:
+                configMapKeyRef:
+                  name: pipeline-config
+                  key: TRK_MODEL_NAME
+            - name: MODEL_VERSION
+              valueFrom:
+                configMapKeyRef:
+                  name: pipeline-config
+                  key: TRK_MODEL_VERSION
+            - name: OUTPUT_ROOT
+              valueFrom:
+                configMapKeyRef:
+                  name: pipeline-config
+                  key: OUTPUT_ROOT
+            - name: MODEL_CACHE_DIR
+              valueFrom:
+                configMapKeyRef:
+                  name: pipeline-config
+                  key: MODEL_CACHE_DIR
+            - name: SHARD_BARRIER_TIMEOUT_S
+              valueFrom:
+                configMapKeyRef:
+                  name: pipeline-config
+                  key: SHARD_BARRIER_TIMEOUT_S
+            - name: TRACK_WINDOW_SIZE
+              valueFrom:
+                configMapKeyRef:
+                  name: pipeline-config
+                  key: TRACK_WINDOW_SIZE
+            - name: MINIO_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: minio-credentials
+                  key: MINIO_ACCESS_KEY
+            - name: MINIO_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: minio-credentials
+                  key: MINIO_SECRET_KEY
+            - name: OMP_NUM_THREADS
+              value: "1"
+            - name: OPENBLAS_NUM_THREADS
+              value: "1"
+            - name: MKL_NUM_THREADS
+              value: "1"
+            - name: NUMEXPR_NUM_THREADS
+              value: "1"
           resources:
             requests:
               cpu: "1"
-              memory: "4Gi"
+              memory: "2Gi"
             limits:
-              cpu: "2"
-              memory: "8Gi"
-              # Uncomment below once real GPU inference code is enabled:
-              # nvidia.com/gpu: 1
+              cpu: "1"
+              memory: "4Gi"
+          readinessProbe:
+            tcpSocket:
+              port: 50051
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            failureThreshold: 24
+          livenessProbe:
+            tcpSocket:
+              port: 50051
+            initialDelaySeconds: 60
+            periodSeconds: 15
           volumeMounts:
-            - name: data-vol
-              mountPath: /mnt/data
-            - name: dshm
-              mountPath: /dev/shm
+            # Intentionally NO ground-truth mount in the tracking pod
+            - name: pipeline-outputs
+              mountPath: /mnt/data/pipeline_outputs
+            - name: model-cache
+              mountPath: /tmp/models
       volumes:
-        - name: data-vol
+        - name: pipeline-outputs
           hostPath:
-            path: /mnt/data
-            type: Directory
-        - name: dshm
-          emptyDir:
-            medium: Memory
-            sizeLimit: "4Gi"
+            path: /mnt/data/pipeline_outputs
+            type: DirectoryOrCreate
+        - name: model-cache
+          emptyDir: {}
 ---
 apiVersion: v1
 kind: Service
 metadata:
-  name: tracking-service
+  name: cell-tracking
 spec:
-  type: ClusterIP
+  clusterIP: None
   selector:
     app: cell-tracking
   ports:
@@ -160,7 +351,6 @@ spec:
       port: 8000
       targetPort: 8000
 ---
-# ================= PROMETHEUS & GRAFANA =================
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -170,13 +360,20 @@ data:
     global:
       scrape_interval: 5s
     scrape_configs:
-      - job_name: 'biohub-pipeline'
+      - job_name: cell-detection
         dns_sd_configs:
           - names:
-              - 'detection-service.default.svc.cluster.local'
-              - 'tracking-service.default.svc.cluster.local'
-            type: 'A'
+              - cell-detection.default.svc.cluster.local
+            type: A
             port: 8000
+            refresh_interval: 5s
+      - job_name: cell-tracking
+        dns_sd_configs:
+          - names:
+              - cell-tracking.default.svc.cluster.local
+            type: A
+            port: 8000
+            refresh_interval: 5s
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -194,16 +391,25 @@ spec:
     spec:
       containers:
         - name: prometheus
-          image: prom/prometheus:v2.53.1
+          image: prom/prometheus:latest
+          imagePullPolicy: IfNotPresent
           args:
-            - "--config.file=/etc/prometheus/prometheus.yml"
+            - --config.file=/etc/prometheus/prometheus.yml
+            - --storage.tsdb.path=/prometheus
           ports:
             - containerPort: 9090
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "256Mi"
+            limits:
+              cpu: "500m"
+              memory: "512Mi"
           volumeMounts:
-            - name: prom-cfg
+            - name: config
               mountPath: /etc/prometheus
       volumes:
-        - name: prom-cfg
+        - name: config
           configMap:
             name: prometheus-config
 ---
@@ -217,6 +423,42 @@ spec:
   ports:
     - port: 9090
       targetPort: 9090
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-datasources
+data:
+  datasources.yaml: |
+    apiVersion: 1
+    datasources:
+      - name: Prometheus
+        uid: prometheus
+        type: prometheus
+        access: proxy
+        url: http://prometheus:9090
+        isDefault: true
+        editable: true
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-dashboard-provider
+data:
+  provider.yaml: |
+    apiVersion: 1
+    providers:
+      - name: BioHub
+        orgId: 1
+        folder: ""
+        type: file
+        disableDeletion: false
+        editable: true
+        allowUiUpdates: true
+        updateIntervalSeconds: 10
+        options:
+          path: /var/lib/grafana/dashboards
+          foldersFromFilesStructure: false
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -237,6 +479,32 @@ spec:
           image: grafana/grafana:11.1.0
           ports:
             - containerPort: 3000
+          env:
+            - name: GF_SECURITY_ADMIN_USER
+              value: "admin"
+            - name: GF_SECURITY_ADMIN_PASSWORD
+              value: "admin"
+            - name: GF_USERS_ALLOW_SIGN_UP
+              value: "false"
+            - name: GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH
+              value: "/var/lib/grafana/dashboards/biohub-grafana-dashboard.json"
+          volumeMounts:
+            - name: grafana-datasources
+              mountPath: /etc/grafana/provisioning/datasources
+            - name: grafana-dashboard-provider
+              mountPath: /etc/grafana/provisioning/dashboards
+            - name: grafana-dashboards
+              mountPath: /var/lib/grafana/dashboards
+      volumes:
+        - name: grafana-datasources
+          configMap:
+            name: grafana-datasources
+        - name: grafana-dashboard-provider
+          configMap:
+            name: grafana-dashboard-provider
+        - name: grafana-dashboards
+          configMap:
+            name: grafana-dashboards
 ---
 apiVersion: v1
 kind: Service

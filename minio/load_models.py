@@ -1,257 +1,171 @@
+"""Ingest temporal_diff+erode@small and tracker/v4 config into MinIO (fail-loud)."""
+from __future__ import annotations
+
 import io
 import json
 import os
-import signal
-import subprocess
 import sys
 import time
-import urllib.error
-import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
 
 from minio import Minio
-from minio.error import S3Error
 
-# All 20 trained model run directories (each containing `ckpt/last.pt` and `config.yaml`)
-MODEL_RUN_DIRS: List[str] = [
-    # 1. temporal_diff+dog
-    "/mnt/data/biohub_working/split_dataset/biohub_runs/grid/temporal_diff+dog@small",
-    "/mnt/data/biohub_working/split_dataset/biohub_runs/grid/temporal_diff+dog@medium",
-    "/mnt/data/biohub_working/split_dataset/biohub_runs/long/temporal_diff+dog@medium-4000",
-    "/mnt/data/biohub_working/split_dataset/biohub_runs/grid/temporal_diff+dog@large",
-    "/mnt/data/biohub_working/split_dataset/biohub_runs/long/temporal_diff+dog@large-6000",
-    # 2. temporal_stack+erode
-    "/mnt/data/biohub_working/split_dataset/biohub_runs/grid/temporal_stack+erode@small",
-    "/mnt/data/biohub_working/split_dataset/biohub_runs/grid/temporal_stack+erode@medium",
-    "/mnt/data/biohub_working/split_dataset/biohub_runs/long/temporal_stack+erode@medium-4000",
-    "/mnt/data/biohub_working/split_dataset/biohub_runs/grid/temporal_stack+erode@large",
-    "/mnt/data/biohub_working/split_dataset/biohub_runs/long/temporal_stack+erode@large-6000",
-    # 3. temporal_diff+erode
+MODEL_RUN_DIRS = [
     "/mnt/data/biohub_working/split_dataset/biohub_runs/grid/temporal_diff+erode@small",
-    "/mnt/data/biohub_working/split_dataset/biohub_runs/grid/temporal_diff+erode@medium",
-    "/mnt/data/biohub_working/split_dataset/biohub_runs/long/temporal_diff+erode@medium-4000",
-    "/mnt/data/biohub_working/split_dataset/biohub_runs/grid/temporal_diff+erode@large",
-    "/mnt/data/biohub_working/split_dataset/biohub_runs/long/temporal_diff+erode@large-6000",
-    # 4. raw_only+dog+edge+erode
-    "/mnt/data/biohub_working/split_dataset/biohub_runs/grid/raw_only+dog+edge+erode@small",
-    "/mnt/data/biohub_working/split_dataset/biohub_runs/grid/raw_only+dog+edge+erode@medium",
-    "/mnt/data/biohub_working/split_dataset/biohub_runs/long/raw_only+dog+edge+erode@medium-4000",
-    "/mnt/data/biohub_working/split_dataset/biohub_runs/grid/raw_only+dog+edge+erode@large",
-    "/mnt/data/biohub_working/split_dataset/biohub_runs/long/raw_only+dog+edge+erode@large-6000",
+    # Other variants intentionally disabled for the focused temporal_diff+erode@small + v4 pipeline:
+    # "/mnt/data/biohub_working/split_dataset/biohub_runs/grid/temporal_diff+dog@small",
+    # "/mnt/data/biohub_working/split_dataset/biohub_runs/grid/temporal_stack+erode@small",
+    # "/mnt/data/biohub_working/split_dataset/biohub_runs/grid/raw_only+dog+edge+erode@small",
 ]
 
-
-def parse_run_dir(run_dir: str) -> Tuple[str, str, str]:
-    """
-    Parse `<...>/biohub_runs/<suite>/<name>@<version>` into `(name, version, source)`.
-    Example:
-      .../grid/temporal_diff+dog@small -> ("temporal_diff+dog", "small", "<full_path>")
-    """
-    path = Path(run_dir)
-    folder = path.name  # e.g., "temporal_diff+dog@medium-4000"
-    if "@" in folder:
-        name, version = folder.split("@", 1)
-    else:
-        name, version = folder, "v1"
-    return name, version, str(path)
+TRACKER_CONFIG_PATH = Path(os.environ.get("TRACKER_V4_CONFIG_PATH", "/app/tracker_v4_config.json"))
 
 
-def wait_for_minio(api_port: str, timeout_sec: int = 60) -> None:
-    """Poll MinIO's liveness probe until the S3 API is ready to accept uploads."""
-    health_url = f"http://127.0.0.1:{api_port}/minio/health/live"
-    deadline = time.time() + timeout_sec
-    while time.time() < deadline:
-        try:
-            with urllib.request.urlopen(health_url, timeout=2) as resp:
-                if resp.status == 200:
-                    print(f"[minio-init] MinIO server is live on port {api_port}.", flush=True)
-                    return
-        except (urllib.error.URLError, ConnectionResetError, TimeoutError):
-            time.sleep(0.5)
-    raise RuntimeError(f"Timed out waiting for MinIO to become healthy at {health_url}")
-
-
-def get_existing_accuracy(client: Minio, bucket: str, metadata_key: str) -> Optional[float]:
-    """Preserve previously populated `offline_accuracy` across container restarts."""
+def _require_nonempty_file(path: Path) -> int:
+    if not path.is_file():
+        raise FileNotFoundError(f"Required artifact not found: {path}")
     try:
-        resp = client.get_object(bucket, metadata_key)
-        try:
-            existing = json.loads(resp.read().decode("utf-8"))
-            return existing.get("offline_accuracy", None)
-        finally:
-            resp.close()
-            resp.release_conn()
-    except S3Error:
-        return None
+        size = path.stat().st_size
+    except PermissionError as exc:
+        raise PermissionError(
+            f"Artifact unreadable by UID {os.getuid()}: {path}. "
+            "Run chmod a+rX on the run directory."
+        ) from exc
+    if size <= 0:
+        raise ValueError(f"Required artifact is empty (0 bytes): {path}")
+    # Verify read access explicitly
+    with path.open("rb") as f:
+        f.read(1)
+    return size
 
 
-def object_matches_size(client: Minio, bucket: str, object_key: str, expected_size: int) -> bool:
-    """Return True if object already exists in MinIO with the exact same byte size."""
-    try:
-        stat = client.stat_object(bucket, object_key)
-        return stat.size == expected_size
-    except S3Error:
-        return False
-
-
-def ingest_models(
-    client: Minio,
-    bucket: str,
-    force_reupload: bool = False,
-) -> None:
-    """Upload all model weights, config.yaml files, and metadata.json records into MinIO."""
-    if not client.bucket_exists(bucket):
-        client.make_bucket(bucket)
-        print(f"[minio-init] Created bucket '{bucket}'.", flush=True)
-    else:
-        print(f"[minio-init] Using existing bucket '{bucket}'.", flush=True)
-
-    uploaded_count = 0
-    skipped_count = 0
-    missing_count = 0
-
-    for run_dir in MODEL_RUN_DIRS:
-        name, version, source = parse_run_dir(run_dir)
-        weights_path = Path(run_dir) / "ckpt" / "last.pt"
-        config_path = Path(run_dir) / "config.yaml"
-
-        if not weights_path.is_file() or not config_path.is_file():
-            print(
-                f"[minio-init] WARNING: Missing files for {name}@{version} "
-                f"(weights={weights_path.exists()}, config={config_path.exists()}). Skipping.",
-                flush=True,
-            )
-            missing_count += 1
-            continue
-
-        weights_size = weights_path.stat().st_size
-        config_size = config_path.stat().st_size
-
-        prefix = f"{name}/{version}"
-        weights_key = f"{prefix}/last.pt"
-        config_key = f"{prefix}/config.yaml"
-        metadata_key = f"{prefix}/metadata.json"
-
-        # Preserve any offline_accuracy score already recorded in MinIO; default is None (JSON null)
-        offline_accuracy = get_existing_accuracy(client, bucket, metadata_key)
-
-        s3_metadata = {
-            "name": name,
-            "version": version,
-            "source": source,
-            "size-on-disk": str(weights_size),
-            "offline-accuracy": "null" if offline_accuracy is None else str(offline_accuracy),
-        }
-
-        # 1. Upload model checkpoint (`last.pt`) if new or changed
-        if force_reupload or not object_matches_size(client, bucket, weights_key, weights_size):
-            client.fput_object(
-                bucket_name=bucket,
-                object_name=weights_key,
-                file_path=str(weights_path),
-                content_type="application/octet-stream",
-                metadata=s3_metadata,
-            )
-            action = "UPLOADED"
-            uploaded_count += 1
-        else:
-            action = "CACHED"
-            skipped_count += 1
-
-        # 2. Upload corresponding `config.yaml`
-        if force_reupload or not object_matches_size(client, bucket, config_key, config_size):
-            client.fput_object(
-                bucket_name=bucket,
-                object_name=config_key,
-                file_path=str(config_path),
-                content_type="application/x-yaml",
-                metadata=s3_metadata,
-            )
-
-        # 3. Write structured `metadata.json` sidecar (with `offline_accuracy: null` by default)
-        metadata_doc: Dict[str, Any] = {
-            "name": name,
-            "version": version,
-            "source": source,
-            "size_on_disk": weights_size,
-            "config_size_on_disk": config_size,
-            "offline_accuracy": offline_accuracy,  # Serializes as `null` when None
-            "weights_object": weights_key,
-            "config_object": config_key,
-            "updated_at_utc": datetime.now(timezone.utc).isoformat(),
-        }
-        raw_meta = json.dumps(metadata_doc, indent=2).encode("utf-8")
-        client.put_object(
-            bucket_name=bucket,
-            object_name=metadata_key,
-            data=io.BytesIO(raw_meta),
-            length=len(raw_meta),
-            content_type="application/json",
+def _upload_and_verify_file(client: Minio, bucket: str, object_key: str, local_path: Path) -> int:
+    expected_size = _require_nonempty_file(local_path)
+    client.fput_object(bucket, object_key, str(local_path))
+    stat = client.stat_object(bucket, object_key)
+    if stat.size != expected_size:
+        raise RuntimeError(
+            f"Upload size mismatch for s3://{bucket}/{object_key}: "
+            f"local={expected_size}, remote={stat.size}"
         )
+    print(f"[load_models] Uploaded & verified {object_key} ({expected_size} bytes)", flush=True)
+    return expected_size
 
-        print(
-            f"[minio-init] [{action}] {name}@{version} | "
-            f"size_on_disk={weights_size} B | offline_accuracy={offline_accuracy}",
-            flush=True,
-        )
 
-    print(
-        f"[minio-init] Ingestion complete: {uploaded_count} uploaded, "
-        f"{skipped_count} already cached, {missing_count} missing.",
-        flush=True,
+def _upload_and_verify_json(client: Minio, bucket: str, object_key: str, payload: dict) -> int:
+    raw = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
+    client.put_object(
+        bucket,
+        object_key,
+        io.BytesIO(raw),
+        length=len(raw),
+        content_type="application/json",
     )
+    stat = client.stat_object(bucket, object_key)
+    if stat.size != len(raw):
+        raise RuntimeError(
+            f"JSON upload size mismatch for s3://{bucket}/{object_key}: "
+            f"local={len(raw)}, remote={stat.size}"
+        )
+    print(f"[load_models] Uploaded & verified {object_key} ({len(raw)} bytes)", flush=True)
+    return len(raw)
+
+
+def _connect(endpoint: str, access_key: str, secret_key: str, secure: bool) -> Minio:
+    client = Minio(endpoint, access_key=access_key, secret_key=secret_key, secure=secure)
+    last_err: Exception | None = None
+    for attempt in range(1, 31):
+        try:
+            client.list_buckets()
+            return client
+        except Exception as exc:
+            last_err = exc
+            print(f"[load_models] Waiting for MinIO ({attempt}/30): {exc}", flush=True)
+            time.sleep(1)
+    raise RuntimeError(f"Could not connect to MinIO at {endpoint}: {last_err}")
 
 
 def main() -> None:
-    data_dir = os.getenv("MINIO_DATA_DIR", "/data")
-    api_port = os.getenv("MINIO_API_PORT", "9000")
-    console_port = os.getenv("MINIO_CONSOLE_PORT", "9001")
-    root_user = os.environ["MINIO_ROOT_USER"]
-    root_password = os.environ["MINIO_ROOT_PASSWORD"]
-    bucket = os.getenv("MINIO_BUCKET", "model-registry")
-    force_reupload = os.getenv("FORCE_REUPLOAD", "false").lower() == "true"
+    endpoint = os.environ.get("MINIO_ENDPOINT", "127.0.0.1:9000")
+    access_key = os.environ.get("MINIO_ACCESS_KEY") or os.environ.get("MINIO_ROOT_USER", "minioadmin")
+    secret_key = os.environ.get("MINIO_SECRET_KEY") or os.environ.get("MINIO_ROOT_PASSWORD", "minioadmin")
+    bucket = os.environ.get("MINIO_BUCKET", "model-registry")
+    secure = os.environ.get("MINIO_SECURE", "false").lower() in ("1", "true", "yes")
 
-    # Start MinIO server as a child process
-    minio_cmd = [
-        "/usr/bin/minio",
-        "server",
-        data_dir,
-        "--address",
-        f":{api_port}",
-        "--console-address",
-        f":{console_port}",
-    ]
-    print(f"[minio-init] Starting MinIO: {' '.join(minio_cmd)}", flush=True)
-    minio_proc = subprocess.Popen(minio_cmd)
+    if not MODEL_RUN_DIRS:
+        raise ValueError("MODEL_RUN_DIRS is empty; at least one detector run dir is required.")
 
-    # Forward SIGTERM/SIGINT from `docker stop` to MinIO for clean shutdown
-    def _forward_signal(signum: int, _frame: Any) -> None:
-        if minio_proc.poll() is None:
-            minio_proc.send_signal(signum)
+    client = _connect(endpoint, access_key, secret_key, secure)
+    if not client.bucket_exists(bucket):
+        client.make_bucket(bucket)
+        print(f"[load_models] Created bucket '{bucket}'", flush=True)
 
-    signal.signal(signal.SIGTERM, _forward_signal)
-    signal.signal(signal.SIGINT, _forward_signal)
+    now_utc = datetime.now(timezone.utc).isoformat()
 
-    try:
-        wait_for_minio(api_port)
-        client = Minio(
-            endpoint=f"127.0.0.1:{api_port}",
-            access_key=root_user,
-            secret_key=root_password,
-            secure=False,
-        )
-        ingest_models(client=client, bucket=bucket, force_reupload=force_reupload)
-    except Exception as exc:
-        print(f"[minio-init] ERROR during startup model ingestion: {exc}", file=sys.stderr, flush=True)
-        minio_proc.terminate()
-        minio_proc.wait()
-        sys.exit(1)
+    # 1. Detector artifacts
+    for run_dir_str in MODEL_RUN_DIRS:
+        run_dir = Path(run_dir_str)
+        if "@" not in run_dir.name:
+            raise ValueError(f"Run directory must use '<name>@<version>' format: {run_dir}")
+        model_name, version = run_dir.name.rsplit("@", 1)
+        prefix = f"{model_name}/{version}"
 
-    # Keep MinIO running in the foreground
-    sys.exit(minio_proc.wait())
+        weights_path = run_dir / "ckpt" / "last.pt"
+        config_path = run_dir / "config.yaml"
+
+        weights_key = f"{prefix}/last.pt"
+        config_key = f"{prefix}/config.yaml"
+        meta_key = f"{prefix}/metadata.json"
+
+        weights_size = _upload_and_verify_file(client, bucket, weights_key, weights_path)
+        config_size = _upload_and_verify_file(client, bucket, config_key, config_path)
+
+        metadata = {
+            "name": model_name,
+            "version": version,
+            "size_on_disk": weights_size,
+            "config_size_on_disk": config_size,
+            "offline_accuracy": None,
+            "weights_key": weights_key,
+            "config_key": config_key,
+            "run_dir": str(run_dir),
+            "uploaded_at_utc": now_utc,
+        }
+        _upload_and_verify_json(client, bucket, meta_key, metadata)
+
+    # 2. Tracker v4 config artifacts
+    cfg_size = _require_nonempty_file(TRACKER_CONFIG_PATH)
+    tracker_cfg = json.loads(TRACKER_CONFIG_PATH.read_text(encoding="utf-8"))
+    trk_name = tracker_cfg["name"]
+    trk_version = tracker_cfg["version"]
+    trk_prefix = f"{trk_name}/{trk_version}"
+    trk_cfg_key = f"{trk_prefix}/config.json"
+    trk_meta_key = f"{trk_prefix}/metadata.json"
+
+    _upload_and_verify_file(client, bucket, trk_cfg_key, TRACKER_CONFIG_PATH)
+    trk_meta = {
+        "name": trk_name,
+        "version": trk_version,
+        "variant": tracker_cfg["variant"],
+        "feats": tracker_cfg["feats"],
+        "thr": tracker_cfg["thr"],
+        "c_div": tracker_cfg["c_div"],
+        "c_birth": tracker_cfg["c_birth"],
+        "c_death": tracker_cfg["c_death"],
+        "w_app": tracker_cfg["w_app"],
+        "size_on_disk": cfg_size,
+        "config_key": trk_cfg_key,
+        "uploaded_at_utc": now_utc,
+    }
+    _upload_and_verify_json(client, bucket, trk_meta_key, trk_meta)
+
+    print("Ingestion complete", flush=True)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as exc:
+        print(f"[load_models] FATAL: {exc}", file=sys.stderr, flush=True)
+        sys.exit(1)

@@ -59,9 +59,32 @@ def link(frames: list, real_idx: list, cfg: LinkConfig, feats: list | None = Non
     feats[t] = (N_t, F) log feature values (intensity / DoG / erosion ...) or None: adds  w_app * sum_f min((f_j - f_i)^2 / app_sigma^2, app_cap)  to every link cost
     (both continuation and daughter slots); the gate stays purely spatial.
     -> edges [(t, i, j)]: detection i of frame t -> detection j of frame t+1."""
+    T = len(frames)
+    if T == 0:
+        return []
+    if len(real_idx) != T:
+        raise ValueError(f"real_idx length {len(real_idx)} != frames length {T}")
+    if feats is not None:
+        if len(feats) != T:
+            raise AssertionError(f"Feature frame list length {len(feats)} != frames length {T}")
+        n_feat: int | None = None
+        for t in range(T):
+            n_det_t = len(frames[t])
+            f_t = np.asarray(feats[t], float)
+            if f_t.size == 0 and n_det_t == 0:
+                continue
+            if f_t.ndim == 2 and f_t.shape[0] != n_det_t:
+                raise AssertionError(f"Feature count {f_t.shape[0]} != detection count {n_det_t} at frame {t}")
+            f_t = f_t.reshape(n_det_t, -1)
+            if n_feat is None:
+                n_feat = f_t.shape[1]
+            elif f_t.shape[1] != n_feat:
+                raise AssertionError(f"Inconsistent feature width at frame {t}: {f_t.shape[1]} != {n_feat}")
+            if not np.all(np.isfinite(f_t)):
+                raise ValueError(f"Appearance features at frame {t} contain NaN or Inf")
+
     R = np.array(cfg.sigma_m) ** 2
     edges = []
-    T = len(frames)
     node = np.arange(len(frames[0]))
     st = _new_state(np.asarray(frames[0], float).reshape(-1, 3), cfg)
     if feats is not None:

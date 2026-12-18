@@ -1,0 +1,71 @@
+FROM python:3.12-slim
+
+ENV PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PYTHONPATH=/app
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    git \
+    curl \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+COPY requirements-base.txt /tmp/requirements-base.txt
+RUN pip install -r /tmp/requirements-base.txt \
+    && rm -f /tmp/requirements-base.txt
+
+# Clone official evaluation repo at build time (no runtime git clone/pip install)
+RUN git clone --depth 1 \
+    https://github.com/royerlab/kaggle-cell-tracking-competition.git \
+    /opt/kaggle-cell-tracking-competition
+
+# Isolated evaluation venv (numpy between 1.26.4 and 2.1.0, CPU-only torch, tracking-cellmot's tracksdata)
+RUN python -m venv /opt/eval-venv \
+    && /opt/eval-venv/bin/pip install --upgrade pip \
+    && /opt/eval-venv/bin/pip install --index-url https://download.pytorch.org/whl/cpu torch \
+    && /opt/eval-venv/bin/pip freeze | grep '^torch==' > /tmp/eval-torch-constraint.txt \
+    && /opt/eval-venv/bin/pip install \
+        -c /tmp/eval-torch-constraint.txt \
+        --extra-index-url https://download.pytorch.org/whl/cpu \
+        /opt/kaggle-cell-tracking-competition \
+        "numpy>=1.26.4,<2.1.0" \
+        zarr \
+        geff \
+        polars \
+        scipy \
+        pandas \
+        pyarrow \
+    && rm -f /tmp/eval-torch-constraint.txt
+
+# Fail build loudly if eval-venv or official scripts are missing/misaligned
+RUN /opt/eval-venv/bin/python -c "\
+import importlib.metadata, pathlib, numpy, zarr, tracksdata, tracksdata.graph, geff, polars, scipy, pandas, tracking_cellmot; \
+from numpy.lib import NumpyVersion; \
+v = NumpyVersion(numpy.__version__); \
+assert NumpyVersion('1.26.4') <= v < NumpyVersion('2.1.0'), f'Bad numpy version: {numpy.__version__}'; \
+tv = importlib.metadata.version('tracksdata'); \
+assert hasattr(tracksdata.graph.IndexedRXGraph, 'from_geff'), 'Missing IndexedRXGraph.from_geff'; \
+repo = pathlib.Path('/opt/kaggle-cell-tracking-competition'); \
+assert (repo / 'scripts' / 'csv_to_geffs.py').is_file(), 'Missing scripts/csv_to_geffs.py'; \
+assert (repo / 'scripts' / 'evaluate.py').is_file(), 'Missing scripts/evaluate.py'; \
+print(f'eval-venv OK: numpy={numpy.__version__} zarr={zarr.__version__} tracksdata={tv}')"
+
+COPY proto/ /app/proto/
+RUN python -m grpc_tools.protoc \
+    -I/app/proto \
+    --python_out=/app \
+    --grpc_python_out=/app \
+    /app/proto/pipeline.proto
+
+COPY server.py /app/server.py
+COPY load_gen.py /app/load_gen.py
+
+# Evaluation assets used by load-gen inside /opt/eval-venv (not mounted into tracking pod)
+COPY eval/evaluate_all.py /opt/eval/evaluate_all.py
+COPY UNET_RUNS/biohub_tracker/tracker/__init__.py /opt/eval/tracker/__init__.py
+COPY UNET_RUNS/biohub_tracker/tracker/score.py /opt/eval/tracker/score.py
+COPY UNET_RUNS/biohub_tracker/tracker/official/ /opt/eval/tracker/official/
+
+CMD ["python", "/app/server.py"]
