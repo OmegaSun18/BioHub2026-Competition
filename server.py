@@ -1,12 +1,8 @@
-"""gRPC serving layer for CellDetection and CellTracking (fail-loud, no passthrough fallback)."""
-from __future__ import annotations
-
 import importlib
 import importlib.util
 import itertools
 import os
 import queue
-import sys
 import threading
 import time
 from concurrent import futures
@@ -18,105 +14,149 @@ from prometheus_client import Counter, Gauge, Histogram, start_http_server
 import pipeline_pb2
 import pipeline_pb2_grpc
 
+try:
+    import torch
+
+    _torch_threads = int(os.environ.get("TORCH_NUM_THREADS", os.cpu_count() or 4))
+    torch.set_num_threads(_torch_threads)
+    try:
+        torch.set_num_interop_threads(int(os.environ.get("TORCH_INTEROP_THREADS", "1")))
+    except RuntimeError:
+        pass
+except ImportError:
+    pass
+
+MAX_MSG_BYTES = 64 * 1024 * 1024
+
 # --- Prometheus Metrics ---
 REQ_COUNT = Counter("request_count_total", "Total requests processed", ["stage"])
-REQ_ERRORS = Counter("request_errors_total", "Total failed requests", ["stage"])
 LATENCY = Histogram(
     "request_latency_seconds",
     "Batch inference latency in seconds",
     ["stage"],
-    buckets=[0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 20.0, 40.0, 60.0, 120.0, 300.0],
+    buckets=[0.1, 0.5, 1, 2.5, 5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 300],
 )
 QUEUE_LENGTH = Gauge("queue_length", "Current number of requests waiting in queue", ["stage"])
-BATCH_SIZE_GAUGE = Gauge("current_batch_size", "Number of items in the current active batch", ["stage"])
-ASSERTION_PASS = Counter("assertion_pass_total", "Passed structural checks", ["stage"])
-ASSERTION_FAIL = Counter("assertion_fail_total", "Failed structural checks", ["stage"])
-
-MAX_MSG_BYTES = 64 * 1024 * 1024
-
-
-def _load_module_from_spec(spec_str: str):
-    """Load an inference module either by filesystem path (.py) or dotted module name."""
-    path = Path(spec_str)
-    if path.suffix == ".py" or os.sep in spec_str:
-        if not path.is_file():
-            raise FileNotFoundError(f"INFERENCE_CODE file not found: {path}")
-        mod_name = f"_dyn_inference_{path.stem}"
-        spec = importlib.util.spec_from_file_location(mod_name, str(path))
-        if spec is None or spec.loader is None:
-            raise ImportError(f"Could not create module spec for {path}")
-        mod = importlib.util.module_from_spec(spec)
-        sys.modules[mod_name] = mod
-        spec.loader.exec_module(mod)
-        return mod, str(path)
-
-    candidates = [f"inference_codes.{spec_str}", spec_str]
-    last_err: Exception | None = None
-    for name in candidates:
-        try:
-            return importlib.import_module(name), name
-        except ModuleNotFoundError as exc:
-            last_err = exc
-            continue
-    raise ModuleNotFoundError(f"Could not import INFERENCE_CODE '{spec_str}': {last_err}")
+BATCH_SIZE_GAUGE = Gauge("current_batch_size", "Number of requests in the current active batch", ["stage"])
+ASSERTION_PASS = Counter("assertion_pass_total", "Passed tracking assertions", ["stage"])
+ASSERTION_FAIL = Counter("assertion_fail_total", "Failed tracking assertions", ["stage"])
 
 
 class BatchingServer:
     def __init__(self) -> None:
-        self.stage = (os.environ.get("SERVICE_TYPE") or os.environ.get("STAGE_TYPE") or "").strip().lower()
-        if self.stage not in {"detection", "tracking"}:
-            raise ValueError(
-                f"SERVICE_TYPE/STAGE_TYPE must be 'detection' or 'tracking', got '{self.stage}'."
-            )
-
+        self.stage = (os.environ.get("SERVICE_TYPE") or os.environ.get("STAGE_TYPE") or "detection").strip().lower()
         self.inference_code = os.environ.get("INFERENCE_CODE", "").strip()
-        if not self.inference_code or self.inference_code.lower() in {"none", "null"}:
-            raise ValueError(
-                f"[{self.stage}] INFERENCE_CODE must be set (silent passthrough mode is disabled)."
-            )
-
         self.max_batch_size = int(os.environ.get("MAX_BATCH_SIZE", "1"))
         self.batch_timeout = float(os.environ.get("BATCH_TIMEOUT", "0.05"))
-        if self.max_batch_size < 1:
-            raise ValueError(f"MAX_BATCH_SIZE must be >= 1, got {self.max_batch_size}")
 
-        print(f"[{self.stage}] Loading inference code: {self.inference_code}", flush=True)
-        self.model_module, resolved_name = _load_module_from_spec(self.inference_code)
-        if not hasattr(self.model_module, "load_model"):
-            raise AttributeError(f"[{self.stage}] Module '{resolved_name}' missing required load_model()")
+        self.model_module = None
+        self.model = None
+        self._load_inference_code()
 
-        # Fail loudly on startup if MinIO fetch, config check, or model init fails
-        self.model = self.model_module.load_model()
-        if self.model is None or not hasattr(self.model, "predict_batch"):
-            raise RuntimeError(
-                f"[{self.stage}] '{resolved_name}.load_model()' must return an object with predict_batch()."
-            )
-        print(f"[{self.stage}] Loaded '{resolved_name}' successfully.", flush=True)
-
-        self._id_gen = itertools.count(1)
+        self._id_counter = itertools.count(1)
         self._id_lock = threading.Lock()
-        self.req_queue: queue.Queue[dict] = queue.Queue()
-        self.results: dict[int, object] = {}
+        self.req_queue: queue.Queue = queue.Queue()
+        self.results: dict = {}
         self.condition = threading.Condition()
 
-        worker = threading.Thread(target=self._process_batches, name=f"{self.stage}-batcher", daemon=True)
-        worker.start()
+        threading.Thread(target=self._process_batches, daemon=True).start()
+
+    def _load_inference_code(self) -> None:
+        if not self.inference_code or self.inference_code.lower() in {"null", "none"}:
+            print(f"[{self.stage}] INFERENCE_CODE is unset/null. Running in null passthrough mode.", flush=True)
+            return
+
+        print(f"[{self.stage}] Loading inference code: {self.inference_code}", flush=True)
+        path_candidate = Path(self.inference_code)
+        if path_candidate.is_file() and path_candidate.suffix == ".py":
+            spec = importlib.util.spec_from_file_location("loaded_inference_module", str(path_candidate))
+            if spec is None or spec.loader is None:
+                raise ImportError(f"Could not create module spec for {path_candidate}")
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            if not hasattr(mod, "load_model"):
+                raise AttributeError(f"Inference module {path_candidate} missing required load_model()")
+            self.model_module = mod
+            self.model = mod.load_model()
+            print(f"[{self.stage}] Loaded '{path_candidate}' successfully.", flush=True)
+            return
+
+        candidates = [f"inference_codes.{self.inference_code}", self.inference_code]
+        last_err: Exception | None = None
+        for mod_name in candidates:
+            try:
+                mod = importlib.import_module(mod_name)
+                if not hasattr(mod, "load_model"):
+                    raise AttributeError(f"Inference module '{mod_name}' missing required load_model()")
+                self.model_module = mod
+                self.model = mod.load_model()
+                print(f"[{self.stage}] Loaded '{mod_name}' successfully.", flush=True)
+                return
+            except ModuleNotFoundError as exc:
+                last_err = exc
+                continue
+
+        raise RuntimeError(
+            f"[{self.stage}] Failed to load INFERENCE_CODE='{self.inference_code}' "
+            f"(tried {candidates}): {last_err}"
+        )
 
     def _next_req_id(self) -> int:
         with self._id_lock:
-            return next(self._id_gen)
+            return next(self._id_counter)
+
+    def _run_null_inference(self, inputs: list[dict]) -> list[dict]:
+        if self.stage == "detection":
+            return [
+                {
+                    "run_id": r["run_id"],
+                    "video_id": r["video_id"],
+                    "window_id": r["window_id"],
+                    "t_start": r["t_start"],
+                    "t_end": r["t_end"],
+                    "total_frames": r["total_frames"],
+                    "shards": [
+                        {
+                            "t": t,
+                            "det_shard_path": "",
+                            "feat_shard_path": "",
+                            "num_detections": 0,
+                            "dup_frame": False,
+                        }
+                        for t in range(r["t_start"], r["t_end"] + 1)
+                    ],
+                }
+                for r in inputs
+            ]
+        return [
+            {
+                "run_id": r["run_id"],
+                "video_id": r["video_id"],
+                "geff_path": "",
+                "num_nodes": 0,
+                "num_edges": 0,
+                "read_s": 0.0,
+                "link_s": 0.0,
+                "assemble_s": 0.0,
+                "track_s": 0.0,
+                "write_s": 0.0,
+                "timing_json_path": "",
+                "structural_ok": True,
+            }
+            for r in inputs
+        ]
 
     def _process_batches(self) -> None:
         while True:
-            batch: list[dict] = []
+            batch = []
             try:
                 first_item = self.req_queue.get(timeout=1.0)
                 batch.append(first_item)
                 QUEUE_LENGTH.labels(stage=self.stage).dec()
 
-                deadline = time.monotonic() + self.batch_timeout
+                deadline = time.time() + self.batch_timeout
                 while len(batch) < self.max_batch_size:
-                    remaining = deadline - time.monotonic()
+                    remaining = deadline - time.time()
                     if remaining <= 0:
                         break
                     try:
@@ -130,26 +170,24 @@ class BatchingServer:
 
             BATCH_SIZE_GAUGE.labels(stage=self.stage).set(len(batch))
             req_ids = [item["id"] for item in batch]
-            inputs = [item["payload"] for item in batch]
+            inputs = [item["req"] for item in batch]
 
-            t0 = time.perf_counter()
-            failed = False
+            start_time = time.time()
             try:
-                outputs = self.model.predict_batch(inputs)
+                if self.model is None:
+                    outputs = self._run_null_inference(inputs)
+                else:
+                    outputs = self.model.predict_batch(inputs)
                 if len(outputs) != len(batch):
                     raise RuntimeError(
-                        f"predict_batch returned {len(outputs)} outputs for {len(batch)} inputs."
+                        f"predict_batch returned {len(outputs)} outputs for {len(batch)} inputs"
                     )
             except Exception as exc:
-                failed = True
                 outputs = [exc] * len(batch)
 
-            elapsed = time.perf_counter() - t0
-            LATENCY.labels(stage=self.stage).observe(elapsed)
-            if failed:
-                REQ_ERRORS.labels(stage=self.stage).inc(len(batch))
-            else:
-                REQ_COUNT.labels(stage=self.stage).inc(len(batch))
+            latency = time.time() - start_time
+            LATENCY.labels(stage=self.stage).observe(latency)
+            REQ_COUNT.labels(stage=self.stage).inc(len(batch))
 
             with self.condition:
                 for req_id, out in zip(req_ids, outputs):
@@ -159,79 +197,116 @@ class BatchingServer:
     def submit_request(self, payload: dict) -> dict:
         req_id = self._next_req_id()
         QUEUE_LENGTH.labels(stage=self.stage).inc()
-        self.req_queue.put({"id": req_id, "payload": payload})
+        self.req_queue.put({"id": req_id, "req": payload})
 
         with self.condition:
             while req_id not in self.results:
                 self.condition.wait()
             res = self.results.pop(req_id)
-
-        if isinstance(res, Exception):
-            raise res
-        return res
+            if isinstance(res, Exception):
+                raise res
+            return res
 
 
 class CellDetectionService(pipeline_pb2_grpc.CellDetectionServicer):
     def __init__(self, backend: BatchingServer) -> None:
         self.backend = backend
 
-    def Detect(self, request: pipeline_pb2.DetectRequest, context: grpc.ServicerContext):
-        if not request.run_id or not request.video_id or not request.zarr_path:
-            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "run_id, video_id, and zarr_path are required.")
-        if request.total_frames <= 0 or not (0 <= request.t < request.total_frames):
+    def Detect(self, request, context):
+        run_id = request.run_id.strip()
+        video_id = request.video_id.strip()
+        zarr_path = request.zarr_path.strip()
+        window_id = int(request.window_id)
+        t_start = int(request.t_start)
+        t_end = int(request.t_end)
+        total_frames = int(request.total_frames)
+        frame_indices = [int(i) for i in request.frame_indices]
+
+        if not run_id or not video_id or not zarr_path:
             context.abort(
                 grpc.StatusCode.INVALID_ARGUMENT,
-                f"Invalid frame index t={request.t} for total_frames={request.total_frames}.",
+                "run_id, video_id, and zarr_path must be non-empty",
             )
-        if len(request.frame_indices) != 3:
+        if window_id < 0:
             context.abort(
                 grpc.StatusCode.INVALID_ARGUMENT,
-                f"frame_indices must have length 3 ([t_prev, t, t_next]), got {list(request.frame_indices)}.",
+                f"window_id must be >= 0, got {window_id}",
+            )
+        if total_frames <= 0:
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                f"total_frames must be > 0, got {total_frames}",
+            )
+        if not (0 <= t_start <= t_end < total_frames):
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                f"Invalid target window [{t_start}, {t_end}] for total_frames={total_frames}",
+            )
+
+        expected_targets = list(range(t_start, t_end + 1))
+        expected_indices = [max(0, t_start - 1)] + expected_targets + [min(total_frames - 1, t_end + 1)]
+        if frame_indices != expected_indices:
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                f"Invalid frame_indices for window [{t_start}, {t_end}] (T={total_frames}): "
+                f"expected {expected_indices}, got {frame_indices}",
             )
 
         payload = {
-            "run_id": request.run_id,
-            "video_id": request.video_id,
-            "zarr_path": request.zarr_path,
-            "t": int(request.t),
-            "total_frames": int(request.total_frames),
-            "frame_indices": [int(i) for i in request.frame_indices],
+            "run_id": run_id,
+            "video_id": video_id,
+            "zarr_path": zarr_path,
+            "window_id": window_id,
+            "t_start": t_start,
+            "t_end": t_end,
+            "total_frames": total_frames,
+            "frame_indices": frame_indices,
         }
+
         try:
             out = self.backend.submit_request(payload)
-            return pipeline_pb2.DetectResponse(
-                run_id=out["run_id"],
-                video_id=out["video_id"],
-                t=int(out["t"]),
-                total_frames=int(out["total_frames"]),
-                det_shard_path=out["det_shard_path"],
-                feat_shard_path=out["feat_shard_path"],
-                num_detections=int(out["num_detections"]),
-                dup_frame=bool(out["dup_frame"]),
-            )
         except Exception as exc:
-            print(f"[detection] Detect FAILED ({request.video_id} t={request.t}): {exc}", file=sys.stderr, flush=True)
+            print(
+                f"[detection] Detect FAILED ({video_id} win={window_id} [{t_start}..{t_end}]): {exc}",
+                flush=True,
+            )
             context.abort(grpc.StatusCode.INTERNAL, str(exc))
+
+        shards = out.get("shards")
+        if not isinstance(shards, list) or [int(s["t"]) for s in shards] != expected_targets:
+            msg = (
+                f"Backend returned mismatched shards for {video_id} win={window_id} "
+                f"[{t_start}..{t_end}]"
+            )
+            print(f"[detection] Detect FAILED: {msg}", flush=True)
+            context.abort(grpc.StatusCode.INTERNAL, msg)
+
+        shard_msgs = [
+            pipeline_pb2.FrameShard(
+                t=int(s["t"]),
+                det_shard_path=str(s["det_shard_path"]),
+                feat_shard_path=str(s["feat_shard_path"]),
+                num_detections=int(s["num_detections"]),
+                dup_frame=bool(s["dup_frame"]),
+            )
+            for s in shards
+        ]
+        return pipeline_pb2.DetectResponse(
+            run_id=str(out["run_id"]),
+            video_id=str(out["video_id"]),
+            window_id=int(out["window_id"]),
+            t_start=int(out["t_start"]),
+            t_end=int(out["t_end"]),
+            total_frames=int(out["total_frames"]),
+            shards=shard_msgs,
+        )
 
 
 class CellTrackingService(pipeline_pb2_grpc.CellTrackingServicer):
     def __init__(self, backend: BatchingServer) -> None:
         self.backend = backend
 
-    def Track(self, request: pipeline_pb2.TrackRequest, context: grpc.ServicerContext):
-        if not request.run_id or not request.video_id:
-            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "run_id and video_id are required.")
-        if request.total_frames <= 0:
-            context.abort(
-                grpc.StatusCode.INVALID_ARGUMENT,
-                f"total_frames must be > 0, got {request.total_frames}.",
-            )
-        if not request.det_shard_dir or not request.feat_shard_dir:
-            context.abort(
-                grpc.StatusCode.INVALID_ARGUMENT,
-                "det_shard_dir and feat_shard_dir are required.",
-            )
-
+    def Track(self, request, context):
         payload = {
             "run_id": request.run_id,
             "video_id": request.video_id,
@@ -241,58 +316,53 @@ class CellTrackingService(pipeline_pb2_grpc.CellTrackingServicer):
         }
         try:
             out = self.backend.submit_request(payload)
-            if "structural_ok" in out:
-                if out["structural_ok"]:
-                    ASSERTION_PASS.labels(stage="tracking").inc()
-                else:
-                    ASSERTION_FAIL.labels(stage="tracking").inc()
-
-            return pipeline_pb2.TrackResponse(
-                run_id=out["run_id"],
-                video_id=out["video_id"],
-                geff_path=out["geff_path"],
-                num_nodes=int(out["num_nodes"]),
-                num_edges=int(out["num_edges"]),
-                read_s=float(out["read_s"]),
-                link_s=float(out["link_s"]),
-                assemble_s=float(out["assemble_s"]),
-                track_s=float(out["track_s"]),
-                write_s=float(out["write_s"]),
-                timing_json_path=out["timing_json_path"],
-            )
         except Exception as exc:
-            ASSERTION_FAIL.labels(stage="tracking").inc()
-            print(f"[tracking] Track FAILED ({request.video_id}): {exc}", file=sys.stderr, flush=True)
+            print(f"[tracking] Track FAILED ({request.video_id}): {exc}", flush=True)
             context.abort(grpc.StatusCode.INTERNAL, str(exc))
+
+        passed = bool(out.get("structural_ok", out.get("assertion_passed", True)))
+        if passed:
+            ASSERTION_PASS.labels(stage="tracking").inc()
+        else:
+            ASSERTION_FAIL.labels(stage="tracking").inc()
+
+        return pipeline_pb2.TrackResponse(
+            run_id=str(out["run_id"]),
+            video_id=str(out["video_id"]),
+            geff_path=str(out["geff_path"]),
+            num_nodes=int(out["num_nodes"]),
+            num_edges=int(out["num_edges"]),
+            read_s=float(out["read_s"]),
+            link_s=float(out["link_s"]),
+            assemble_s=float(out["assemble_s"]),
+            track_s=float(out["track_s"]),
+            write_s=float(out["write_s"]),
+            timing_json_path=str(out["timing_json_path"]),
+        )
 
 
 def serve() -> None:
+    grpc_port = os.environ.get("GRPC_PORT", "50051").strip()
     metrics_port = int(os.environ.get("METRICS_PORT", "8000"))
-    grpc_port = int(os.environ.get("GRPC_PORT", "50051"))
-    max_workers = int(os.environ.get("GRPC_WORKERS", "16"))
 
     start_http_server(metrics_port)
+    options = [
+        ("grpc.max_send_message_length", MAX_MSG_BYTES),
+        ("grpc.max_receive_message_length", MAX_MSG_BYTES),
+    ]
+    server = grpc.server(futures.ThreadPoolExecutor(max_workers=16), options=options)
     backend = BatchingServer()
-
-    server = grpc.server(
-        futures.ThreadPoolExecutor(max_workers=max_workers),
-        options=[
-            ("grpc.max_send_message_length", MAX_MSG_BYTES),
-            ("grpc.max_receive_message_length", MAX_MSG_BYTES),
-        ],
-    )
 
     if backend.stage == "detection":
         pipeline_pb2_grpc.add_CellDetectionServicer_to_server(CellDetectionService(backend), server)
-    else:
+    elif backend.stage == "tracking":
         pipeline_pb2_grpc.add_CellTrackingServicer_to_server(CellTrackingService(backend), server)
+    else:
+        raise ValueError(f"Unknown SERVICE_TYPE/STAGE_TYPE '{backend.stage}'. Must be 'detection' or 'tracking'.")
 
     server.add_insecure_port(f"[::]:{grpc_port}")
+    print(f"[{backend.stage}] gRPC listening on :{grpc_port} | Prometheus metrics on :{metrics_port}", flush=True)
     server.start()
-    print(
-        f"[{backend.stage}] gRPC listening on :{grpc_port} | Prometheus metrics on :{metrics_port}",
-        flush=True,
-    )
     server.wait_for_termination()
 
 

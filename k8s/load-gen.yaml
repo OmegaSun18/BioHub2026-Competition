@@ -27,6 +27,18 @@ spec:
                 configMapKeyRef:
                   name: pipeline-config
                   key: OUTPUT_ROOT
+            - name: WINDOW_SIZE
+              valueFrom:
+                configMapKeyRef:
+                  name: pipeline-config
+                  key: WINDOW_SIZE
+            - name: TRACK_WINDOW_SIZE
+              valueFrom:
+                configMapKeyRef:
+                  name: pipeline-config
+                  key: TRACK_WINDOW_SIZE
+            - name: GRPC_RPC_TIMEOUT_S
+              value: "600"
             - name: NUM_VIDEOS
               value: "3"
             - name: SAMPLE_SEED

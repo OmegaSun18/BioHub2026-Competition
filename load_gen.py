@@ -1,11 +1,13 @@
-"""3-frame sliding-window gRPC load generator and post-tracking evaluator (fail-loud).
+"""Variable-window gRPC load generator and post-tracking evaluator (fail-loud).
 
 Runs inside biohub-base:latest (k8s/load-gen.yaml). Selects NUM_VIDEOS annotated test videos
-deterministically using SAMPLE_SEED, fans out T clamped 3-frame Detect RPCs per video via
-round_robin across cell-detection replicas, waits for all T shards before calling Track once
-per video, verifies .geff round-trip integrity, writes submission.csv, runs both patched
-eval/evaluate_all.py and tracker.score.score_dir() inside /opt/eval-venv, cross-checks both
-scorers within 1e-4, and writes JSON/CSV/Markdown artifacts under <OUTPUT_ROOT>/<run_id>/eval/.
+deterministically using SAMPLE_SEED, partitions each video into non-overlapping target windows
+of size WINDOW_SIZE (sending clamped W+2 frame_indices per Detect RPC via round_robin across
+cell-detection replicas), waits for all window shards and verifies exact frame coverage before
+calling Track once per video, verifies .geff round-trip integrity, writes submission.csv, runs
+both patched eval/evaluate_all.py and tracker.score.score_dir() inside /opt/eval-venv,
+cross-checks both scorers within 1e-4, writes JSON/CSV/Markdown artifacts under
+<OUTPUT_ROOT>/<run_id>/eval/, and updates tracking-window aggregates under <OUTPUT_ROOT>/.
 """
 from __future__ import annotations
 
@@ -17,6 +19,7 @@ import os
 import subprocess
 import sys
 import time
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -286,21 +289,151 @@ def _write_submission_csv(graphs: list[dict[str, Any]], dst_csv: Path) -> int:
     return row_id
 
 
-async def _detect_one_frame(
+def _build_windows(total_frames: int, window_size: int) -> list[tuple[int, int, int]]:
+    """Partition [0, total_frames - 1] into non-overlapping inclusive (window_id, t_start, t_end)."""
+    if total_frames <= 0:
+        raise ValueError(f"total_frames must be > 0, got {total_frames}")
+    if window_size < 1:
+        raise ValueError(f"WINDOW_SIZE must be >= 1, got {window_size}")
+    windows: list[tuple[int, int, int]] = []
+    for win_id, t_start in enumerate(range(0, total_frames, window_size)):
+        t_end = min(total_frames - 1, t_start + window_size - 1)
+        windows.append((win_id, t_start, t_end))
+    return windows
+
+
+def _pick_metric(d: dict[str, Any], keys: tuple[str, ...]) -> float:
+    for k in keys:
+        if k in d and d[k] is not None:
+            try:
+                return float(d[k])
+            except (TypeError, ValueError):
+                return float("nan")
+    return float("nan")
+
+
+def _finite_stats(values: list[float]) -> dict[str, float | int | None]:
+    arr = np.asarray(values, dtype=np.float64)
+    fin = arr[np.isfinite(arr)]
+    if fin.size == 0:
+        return {"n_finite": 0, "mean": None, "min": None, "max": None}
+    return {
+        "n_finite": int(fin.size),
+        "mean": float(np.mean(fin)),
+        "min": float(np.min(fin)),
+        "max": float(np.max(fin)),
+    }
+
+
+def _update_tracking_window_aggregates(
+    output_root: Path,
+    run_row: dict[str, Any],
+) -> dict[str, Any]:
+    """Upsert this run into tracking_window_runs.csv and aggregate scores per tracking window."""
+    runs_csv = output_root / "tracking_window_runs.csv"
+    agg_csv = output_root / "tracking_window_aggregates.csv"
+    agg_json = output_root / "tracking_window_aggregates.json"
+
+    new_df = pd.DataFrame([run_row])
+    if runs_csv.is_file():
+        prev_df = pd.read_csv(
+            runs_csv,
+            dtype={"run_id": str, "track_window_size": str, "selected_videos": str},
+        )
+        prev_df = prev_df[prev_df["run_id"] != str(run_row["run_id"])]
+        all_df = pd.concat([prev_df, new_df], ignore_index=True)
+    else:
+        all_df = new_df
+
+    all_df["track_window_size"] = all_df["track_window_size"].astype(str)
+    all_df["det_window_size"] = all_df["det_window_size"].astype(int)
+
+    output_root.mkdir(parents=True, exist_ok=True)
+    tmp_runs = runs_csv.with_name(f"{runs_csv.name}.tmp.{os.getpid()}")
+    all_df.to_csv(tmp_runs, index=False)
+    os.replace(tmp_runs, runs_csv)
+
+    metric_cols = (
+        "score_py_score",
+        "score_py_edge_jaccard",
+        "score_py_adj_edge_jaccard",
+        "score_py_division_jaccard",
+        "score_py_node_recall",
+        "eval_all_score",
+        "eval_all_edge_jaccard",
+        "eval_all_division_jaccard",
+        "detect_window_p50_s",
+        "detect_amortized_frame_s",
+        "track_s_mean",
+        "e2e_s_mean",
+    )
+
+    by_pair: list[dict[str, Any]] = []
+    for (trk_w, det_w), grp in all_df.groupby(["track_window_size", "det_window_size"], sort=True):
+        entry: dict[str, Any] = {
+            "track_window_size": str(trk_w),
+            "det_window_size": int(det_w),
+            "num_runs": int(len(grp)),
+            "total_video_evals": int(grp["num_videos"].sum()),
+            "latest_run_id": str(grp.iloc[-1]["run_id"]),
+        }
+        for col in metric_cols:
+            stats = _finite_stats(grp[col].astype(float).tolist())
+            entry[f"{col}_mean"] = stats["mean"]
+            entry[f"{col}_min"] = stats["min"]
+            entry[f"{col}_max"] = stats["max"]
+        by_pair.append(entry)
+
+    by_track_window: list[dict[str, Any]] = []
+    for trk_w, grp in all_df.groupby("track_window_size", sort=True):
+        entry = {
+            "track_window_size": str(trk_w),
+            "det_window_sizes": sorted({int(v) for v in grp["det_window_size"].tolist()}),
+            "num_runs": int(len(grp)),
+            "total_video_evals": int(grp["num_videos"].sum()),
+            "latest_run_id": str(grp.iloc[-1]["run_id"]),
+        }
+        for col in metric_cols:
+            stats = _finite_stats(grp[col].astype(float).tolist())
+            entry[f"{col}_mean"] = stats["mean"]
+        by_track_window.append(entry)
+
+    agg_df = pd.DataFrame(by_pair)
+    tmp_agg_csv = agg_csv.with_name(f"{agg_csv.name}.tmp.{os.getpid()}")
+    agg_df.to_csv(tmp_agg_csv, index=False)
+    os.replace(tmp_agg_csv, agg_csv)
+
+    payload = {
+        "updated_by_run_id": str(run_row["run_id"]),
+        "runs_csv": str(runs_csv),
+        "aggregates_csv": str(agg_csv),
+        "by_track_and_det_window": by_pair,
+        "by_track_window_size": by_track_window,
+    }
+    _atomic_write_json(payload, agg_json)
+    return payload
+
+
+async def _detect_one_window(
     stub: pipeline_pb2_grpc.CellDetectionStub,
     sem: asyncio.Semaphore,
     run_id: str,
     video_info: dict[str, Any],
-    t: int,
+    window_id: int,
+    t_start: int,
+    t_end: int,
     timeout_s: float,
 ) -> tuple[pipeline_pb2.DetectResponse, float]:
     total_frames = video_info["total_frames"]
-    frame_indices = [max(0, t - 1), t, min(total_frames - 1, t + 1)]
+    expected_targets = list(range(t_start, t_end + 1))
+    frame_indices = [max(0, t_start - 1)] + expected_targets + [min(total_frames - 1, t_end + 1)]
     req = pipeline_pb2.DetectRequest(
         run_id=run_id,
         video_id=video_info["video_id"],
         zarr_path=video_info["zarr_path"],
-        t=t,
+        window_id=window_id,
+        t_start=t_start,
+        t_end=t_end,
         total_frames=total_frames,
         frame_indices=frame_indices,
     )
@@ -311,22 +444,36 @@ async def _detect_one_frame(
 
     if resp.run_id != run_id or resp.video_id != video_info["video_id"]:
         raise RuntimeError(
-            f"DetectResponse mismatch for {video_info['video_id']} t={t}: "
+            f"DetectResponse mismatch for {video_info['video_id']} win={window_id}: "
             f"got run_id={resp.run_id!r}, video_id={resp.video_id!r}"
         )
-    if int(resp.t) != t or int(resp.total_frames) != total_frames:
+    if (
+        int(resp.window_id) != window_id
+        or int(resp.t_start) != t_start
+        or int(resp.t_end) != t_end
+        or int(resp.total_frames) != total_frames
+    ):
         raise RuntimeError(
-            f"DetectResponse frame mismatch for {video_info['video_id']} t={t}: "
-            f"got t={resp.t}, total_frames={resp.total_frames}"
+            f"DetectResponse window mismatch for {video_info['video_id']} win={window_id}: "
+            f"expected [{t_start}..{t_end}]/T={total_frames}, "
+            f"got win={resp.window_id} [{resp.t_start}..{resp.t_end}]/T={resp.total_frames}"
         )
-    if not resp.det_shard_path or not Path(resp.det_shard_path).is_file():
-        raise FileNotFoundError(
-            f"Detect shard missing for {video_info['video_id']} t={t}: {resp.det_shard_path!r}"
+
+    returned_ts = [int(s.t) for s in resp.shards]
+    if returned_ts != expected_targets:
+        raise RuntimeError(
+            f"DetectResponse shard indices mismatch for {video_info['video_id']} win={window_id}: "
+            f"expected {expected_targets}, got {returned_ts}"
         )
-    if not resp.feat_shard_path or not Path(resp.feat_shard_path).is_file():
-        raise FileNotFoundError(
-            f"Feature shard missing for {video_info['video_id']} t={t}: {resp.feat_shard_path!r}"
-        )
+    for s in resp.shards:
+        if not s.det_shard_path or not Path(s.det_shard_path).is_file():
+            raise FileNotFoundError(
+                f"Detect shard missing for {video_info['video_id']} t={s.t}: {s.det_shard_path!r}"
+            )
+        if not s.feat_shard_path or not Path(s.feat_shard_path).is_file():
+            raise FileNotFoundError(
+                f"Feature shard missing for {video_info['video_id']} t={s.t}: {s.feat_shard_path!r}"
+            )
     return resp, elapsed
 
 
@@ -337,7 +484,9 @@ async def _run_pipeline_for_videos(
     track_addr: str,
     detect_concurrency: int,
     rpc_timeout_s: float,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[float]]:
+    window_size: int,
+    track_window_size: str,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[float], float, int]:
     channel_opts = [
         ("grpc.lb_policy_name", "round_robin"),
         ("grpc.max_send_message_length", MAX_MSG_BYTES),
@@ -351,14 +500,18 @@ async def _run_pipeline_for_videos(
 
     video_metrics: list[dict[str, Any]] = []
     parsed_graphs: list[dict[str, Any]] = []
-    all_frame_latencies: list[float] = []
+    all_window_latencies: list[float] = []
+    total_detect_wall_s = 0.0
+    total_frames_detected = 0
 
     try:
         for info in selected:
             vid = info["video_id"]
             total_frames = info["total_frames"]
+            windows = _build_windows(total_frames, window_size)
             print(
-                f"\n[load_gen] === Video {vid} | T={total_frames} shape={info['shape']} | "
+                f"\n[load_gen] === Video {vid} | T={total_frames} shape={info['shape']} "
+                f"| det_W={window_size} ({len(windows)} windows) track_W={track_window_size} | "
                 f"GT nodes={info['gt_nodes']} edges={info['gt_edges']} divs={info['gt_divisions']} ===",
                 flush=True,
             )
@@ -366,44 +519,62 @@ async def _run_pipeline_for_videos(
             t_vid0 = time.perf_counter()
             t_det0 = time.perf_counter()
             tasks = [
-                asyncio.create_task(_detect_one_frame(det_stub, sem, run_id, info, t, rpc_timeout_s))
-                for t in range(total_frames)
+                asyncio.create_task(
+                    _detect_one_window(
+                        det_stub, sem, run_id, info, win_id, t_start, t_end, rpc_timeout_s
+                    )
+                )
+                for win_id, t_start, t_end in windows
             ]
             raw_results = await asyncio.gather(*tasks, return_exceptions=True)
             detect_wall_s = time.perf_counter() - t_det0
 
             failures = [
-                (t, r) for t, r in enumerate(raw_results) if isinstance(r, BaseException)
+                (windows[i], r) for i, r in enumerate(raw_results) if isinstance(r, BaseException)
             ]
             if failures:
-                preview = "; ".join(f"t={t}: {err}" for t, err in failures[:5])
+                preview = "; ".join(
+                    f"win={w[0]}[{w[1]}..{w[2]}]: {err}" for w, err in failures[:5]
+                )
                 raise RuntimeError(
-                    f"Detection failed for {vid} on {len(failures)}/{total_frames} frames: {preview}"
+                    f"Detection failed for {vid} on {len(failures)}/{len(windows)} windows: {preview}"
                 )
 
-            frame_resps = [r[0] for r in raw_results]
-            frame_lats = [float(r[1]) for r in raw_results]
-            all_frame_latencies.extend(frame_lats)
+            win_resps = [r[0] for r in raw_results]
+            win_lats = [float(r[1]) for r in raw_results]
+            all_window_latencies.extend(win_lats)
+            total_detect_wall_s += detect_wall_s
+            total_frames_detected += total_frames
 
-            seen_ts = {int(r.t) for r in frame_resps}
-            if seen_ts != set(range(total_frames)):
-                raise RuntimeError(f"Incomplete frame set returned for {vid}: got {len(seen_ts)}/{total_frames}")
+            all_shards = [s for resp in win_resps for s in resp.shards]
+            seen_counts = Counter(int(s.t) for s in all_shards)
+            expected_set = set(range(total_frames))
+            if set(seen_counts.keys()) != expected_set or any(c != 1 for c in seen_counts.values()):
+                missing = sorted(expected_set - set(seen_counts.keys()))
+                dups = sorted(t for t, c in seen_counts.items() if c > 1)
+                raise RuntimeError(
+                    f"Shard coverage mismatch for {vid}: got {len(all_shards)} shards for T={total_frames} "
+                    f"(missing={missing[:10]}, dups={dups[:10]})"
+                )
 
-            det_shard_dirs = {str(Path(r.det_shard_path).parent) for r in frame_resps}
-            feat_shard_dirs = {str(Path(r.feat_shard_path).parent) for r in frame_resps}
+            det_shard_dirs = {str(Path(s.det_shard_path).parent) for s in all_shards}
+            feat_shard_dirs = {str(Path(s.feat_shard_path).parent) for s in all_shards}
             if len(det_shard_dirs) != 1 or len(feat_shard_dirs) != 1:
                 raise RuntimeError(
-                    f"Shards for {vid} split across multiple dirs: "
-                    f"det={sorted(det_shard_dirs)} feat={sorted(feat_shard_dirs)}"
+                    f"Inconsistent shard directories for {vid}: "
+                    f"det={sorted(det_shard_dirs)}, feat={sorted(feat_shard_dirs)}"
                 )
             det_shard_dir = next(iter(det_shard_dirs))
             feat_shard_dir = next(iter(feat_shard_dirs))
-            total_dets = sum(int(r.num_detections) for r in frame_resps)
-            dup_frames = sum(1 for r in frame_resps if r.dup_frame)
+            total_dets = sum(int(s.num_detections) for s in all_shards)
+            dup_frames = sum(1 for s in all_shards if s.dup_frame)
+            amortized_frame_s = detect_wall_s / total_frames
 
             print(
-                f"[load_gen]   Detect OK: {total_frames} frames in {detect_wall_s:.2f}s "
-                f"(p50={np.percentile(frame_lats, 50):.2f}s, p95={np.percentile(frame_lats, 95):.2f}s) | "
+                f"[load_gen]   Detect OK: {total_frames} frames in {len(windows)} windows "
+                f"(det_W={window_size}) wall={detect_wall_s:.2f}s ({amortized_frame_s:.2f}s/frame) | "
+                f"win p50={np.percentile(win_lats, 50):.2f}s p95={np.percentile(win_lats, 95):.2f}s "
+                f"mean={np.mean(win_lats):.2f}s max={np.max(win_lats):.2f}s | "
                 f"dets={total_dets} dup_frames={dup_frames}",
                 flush=True,
             )
@@ -448,11 +619,15 @@ async def _run_pipeline_for_videos(
                 "dup_frames": dup_frames,
                 "pred_nodes": int(track_resp.num_nodes),
                 "pred_edges": int(track_resp.num_edges),
+                "det_window_size": window_size,
+                "track_window_size": track_window_size,
+                "num_windows": len(windows),
                 "detect_wall_s": detect_wall_s,
-                "detect_frame_p50_s": float(np.percentile(frame_lats, 50)),
-                "detect_frame_p95_s": float(np.percentile(frame_lats, 95)),
-                "detect_frame_mean_s": float(np.mean(frame_lats)),
-                "detect_frame_max_s": float(np.max(frame_lats)),
+                "detect_amortized_frame_s": amortized_frame_s,
+                "detect_window_p50_s": float(np.percentile(win_lats, 50)),
+                "detect_window_p95_s": float(np.percentile(win_lats, 95)),
+                "detect_window_mean_s": float(np.mean(win_lats)),
+                "detect_window_max_s": float(np.max(win_lats)),
                 "read_s": float(track_resp.read_s),
                 "link_s": float(track_resp.link_s),
                 "assemble_s": float(track_resp.assemble_s),
@@ -472,7 +647,13 @@ async def _run_pipeline_for_videos(
         await det_channel.close()
         await track_channel.close()
 
-    return video_metrics, parsed_graphs, all_frame_latencies
+    return (
+        video_metrics,
+        parsed_graphs,
+        all_window_latencies,
+        total_detect_wall_s,
+        total_frames_detected,
+    )
 
 
 def _run_evaluate_all(
@@ -645,7 +826,13 @@ def main() -> None:
     eval_venv_python = os.environ.get("EVAL_VENV_PYTHON", "/opt/eval-venv/bin/python")
     eval_script_path = os.environ.get("EVAL_SCRIPT_PATH", "/opt/eval/evaluate_all.py")
     detect_concurrency = int(os.environ.get("DETECT_CONCURRENCY", "4"))
-    rpc_timeout_s = float(os.environ.get("GRPC_RPC_TIMEOUT_S", "600"))
+    window_size = int(os.environ.get("WINDOW_SIZE", "1"))
+    if window_size < 1:
+        raise ValueError(f"WINDOW_SIZE must be >= 1, got {window_size}")
+    track_window_size = os.environ.get("TRACK_WINDOW_SIZE", "full").strip() or "full"
+    rpc_timeout_s = float(
+        os.environ.get("GRPC_RPC_TIMEOUT_S", os.environ.get("RPC_TIMEOUT_S", "600"))
+    )
     explicit_env = os.environ.get("VIDEO_NAMES", "").strip()
     explicit_videos = [v.strip() for v in explicit_env.split(",") if v.strip()] or None
 
@@ -664,6 +851,7 @@ def main() -> None:
 
     print(
         f"[load_gen] run_id={run_id} | model={detector_label} + {trk_variant} | "
+        f"det_W={window_size} | track_W={track_window_size} | "
         f"seed={sample_seed} | detect_concurrency={detect_concurrency}",
         flush=True,
     )
@@ -680,7 +868,13 @@ def main() -> None:
             flush=True,
         )
 
-    video_metrics, parsed_graphs, frame_lats = asyncio.run(
+    (
+        video_metrics,
+        parsed_graphs,
+        all_window_latencies,
+        total_detect_wall_s,
+        total_frames_detected,
+    ) = asyncio.run(
         _run_pipeline_for_videos(
             selected=selected,
             run_id=run_id,
@@ -688,6 +882,8 @@ def main() -> None:
             track_addr=track_addr,
             detect_concurrency=detect_concurrency,
             rpc_timeout_s=rpc_timeout_s,
+            window_size=window_size,
+            track_window_size=track_window_size,
         )
     )
 
@@ -724,9 +920,37 @@ def main() -> None:
 
     track_lats = [m["track_s"] for m in video_metrics]
     e2e_lats = [m["e2e_s"] for m in video_metrics]
+    win_lats_all = np.asarray(all_window_latencies, dtype=np.float64)
+    amortized_frame_mean_s = float(total_detect_wall_s / total_frames_detected)
+
+    run_window_row = {
+        "run_id": run_id,
+        "det_window_size": window_size,
+        "track_window_size": track_window_size,
+        "num_videos": len(selected_ids),
+        "selected_videos": ",".join(selected_ids),
+        "total_gt_divisions": int(total_gt_divs),
+        "score_py_score": _pick_metric(sp_summary, ("score",)),
+        "score_py_edge_jaccard": _pick_metric(sp_summary, ("edge_jaccard",)),
+        "score_py_adj_edge_jaccard": _pick_metric(sp_summary, ("adj_edge_jaccard",)),
+        "score_py_division_jaccard": _pick_metric(sp_summary, ("division_jaccard",)),
+        "score_py_node_recall": _pick_metric(sp_summary, ("node_recall",)),
+        "eval_all_score": _pick_metric(ev_row, ("score", "aggregate_score")),
+        "eval_all_edge_jaccard": _pick_metric(ev_row, ("edge_jaccard", "edge_j")),
+        "eval_all_division_jaccard": _pick_metric(ev_row, ("division_jaccard", "division_j", "div_j")),
+        "detect_window_p50_s": float(np.percentile(win_lats_all, 50)),
+        "detect_window_p95_s": float(np.percentile(win_lats_all, 95)),
+        "detect_amortized_frame_s": amortized_frame_mean_s,
+        "track_s_mean": float(np.mean(track_lats)),
+        "e2e_s_mean": float(np.mean(e2e_lats)),
+    }
+    tracking_window_aggs = _update_tracking_window_aggregates(output_root, run_window_row)
+
     report = {
         "run_id": run_id,
         "detector": detector_label,
+        "window_size": window_size,
+        "track_window_size": track_window_size,
         "tracker": trk_variant,
         "sample_seed": sample_seed,
         "selected_videos": selected_ids,
@@ -734,10 +958,14 @@ def main() -> None:
         "submission_csv": str(submission_csv),
         "submission_rows": n_csv_rows,
         "latency_summary": {
-            "total_frames_detected": len(frame_lats),
-            "detect_frame_p50_s": float(np.percentile(frame_lats, 50)),
-            "detect_frame_p95_s": float(np.percentile(frame_lats, 95)),
-            "detect_frame_mean_s": float(np.mean(frame_lats)),
+            "total_windows_detected": int(len(win_lats_all)),
+            "total_frames_detected": int(total_frames_detected),
+            "total_detect_wall_s": float(total_detect_wall_s),
+            "detect_amortized_frame_mean_s": amortized_frame_mean_s,
+            "detect_window_p50_s": float(np.percentile(win_lats_all, 50)),
+            "detect_window_p95_s": float(np.percentile(win_lats_all, 95)),
+            "detect_window_mean_s": float(np.mean(win_lats_all)),
+            "detect_window_max_s": float(np.max(win_lats_all)),
             "track_s_p50": float(np.percentile(track_lats, 50)),
             "track_s_p95": float(np.percentile(track_lats, 95)),
             "track_s_mean": float(np.mean(track_lats)),
@@ -749,11 +977,16 @@ def main() -> None:
         "score_py_summary": sp_summary,
         "evaluate_all_summary": ev_row,
         "cross_check_abs_deltas": crosscheck["deltas"],
+        "tracking_window_run_aggregate": run_window_row,
+        "tracking_window_aggregates": tracking_window_aggs,
         "artifacts": {
             "evaluation_md": str(out_md),
             "evaluation_summary_csv": str(out_summary_csv),
             "evaluation_per_video_csv": str(out_per_video_csv),
             "score_py_json": str(score_py_json),
+            "tracking_window_runs_csv": str(output_root / "tracking_window_runs.csv"),
+            "tracking_window_aggregates_csv": str(output_root / "tracking_window_aggregates.csv"),
+            "tracking_window_aggregates_json": str(output_root / "tracking_window_aggregates.json"),
         },
     }
     report_path = eval_dir / "run_report.json"
@@ -761,11 +994,14 @@ def main() -> None:
 
     print("\n================ SMOKE RUN SUMMARY ================", flush=True)
     print(f"Run ID          : {run_id}", flush=True)
+    print(f"Windows         : det_W={window_size} | track_W={track_window_size}", flush=True)
     print(f"Videos ({len(selected_ids)})      : {', '.join(selected_ids)} (GT divs={total_gt_divs})", flush=True)
     print(
-        f"Detect frame    : p50={report['latency_summary']['detect_frame_p50_s']:.2f}s | "
-        f"p95={report['latency_summary']['detect_frame_p95_s']:.2f}s | "
-        f"mean={report['latency_summary']['detect_frame_mean_s']:.2f}s",
+        f"Detect window   : p50={report['latency_summary']['detect_window_p50_s']:.2f}s | "
+        f"p95={report['latency_summary']['detect_window_p95_s']:.2f}s | "
+        f"mean={report['latency_summary']['detect_window_mean_s']:.2f}s | "
+        f"max={report['latency_summary']['detect_window_max_s']:.2f}s | "
+        f"amortized={amortized_frame_mean_s:.2f}s/frame",
         flush=True,
     )
     print(
@@ -803,6 +1039,18 @@ def main() -> None:
         f"A6={ev_row.get('a6_pass_rate')} (dist>14um={ev_row.get('total_a6_dist_gt_14um')})",
         flush=True,
     )
+    print("\n---- Aggregate Score by Tracking Window ----", flush=True)
+    for row in tracking_window_aggs["by_track_and_det_window"]:
+        s_mean = "NaN" if row["score_py_score_mean"] is None else f"{row['score_py_score_mean']:.4f}"
+        e_mean = "NaN" if row["score_py_edge_jaccard_mean"] is None else f"{row['score_py_edge_jaccard_mean']:.4f}"
+        d_mean = "NaN" if row["score_py_division_jaccard_mean"] is None else f"{row['score_py_division_jaccard_mean']:.4f}"
+        print(
+            f"  track_W={row['track_window_size']:>4} | det_W={row['det_window_size']} | "
+            f"runs={row['num_runs']} video_evals={row['total_video_evals']} | "
+            f"score={s_mean} edge_j={e_mean} div_j={d_mean}",
+            flush=True,
+        )
+    print(f"Aggregates saved: {output_root / 'tracking_window_aggregates.json'}", flush=True)
     print(f"Report saved    : {report_path}", flush=True)
     print("===================================================", flush=True)
 

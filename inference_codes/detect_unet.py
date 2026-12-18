@@ -1,9 +1,10 @@
-"""Stage 1 detection wrapper for temporal_diff+erode@small.
+"""Stage 1 variable-window detection wrapper for temporal_diff+erode@small.
 
 Fetches last.pt/config.yaml/metadata.json from MinIO, validates checkpoint/config/scale parity,
-runs single-pass temporal_diff+erode matching biohub/features/{builders,filters}.py (zero redundant
-p_pipeline or erode_t passes), picks peaks, samples unclipped float32 [raw, P, dog, erode] features
-for tracker v4, and writes both per-frame Parquet shards atomically.
+reads only unique frames inside a window's W+2 clamped indices, runs single-pass
+temporal_diff+erode matching biohub/features/{builders,filters}.py sequentially per target frame
+(flat peak RAM across W), samples unclipped float32 [raw, P, dog, erode] features for tracker v4,
+and writes per-frame Parquet shards atomically.
 """
 from __future__ import annotations
 
@@ -91,7 +92,12 @@ def _assert_cfg_equal(a: Any, b: Any, path: str) -> None:
             raise AssertionError(f"Config length mismatch at '{path}': yaml={a}, ckpt={b}")
         for i, (av, bv) in enumerate(zip(a, b)):
             _assert_cfg_equal(av, bv, f"{path}[{i}]")
-    elif isinstance(a, (int, float)) and isinstance(b, (int, float)) and not isinstance(a, bool) and not isinstance(b, bool):
+    elif (
+        isinstance(a, (int, float))
+        and isinstance(b, (int, float))
+        and not isinstance(a, bool)
+        and not isinstance(b, bool)
+    ):
         if not math.isclose(float(a), float(b), rel_tol=1e-6, abs_tol=1e-9):
             raise AssertionError(f"Config numeric mismatch at '{path}': yaml={a}, ckpt={b}")
     elif a != b:
@@ -123,13 +129,14 @@ def _read_and_validate_zarr_scale(zarr_path: str) -> np.ndarray:
     expected = np.asarray(SCALE, dtype=np.float32)
     if not np.allclose(scale_zyx, expected, rtol=1e-4, atol=1e-5):
         raise ValueError(
-            f"Voxel scale mismatch for {zarr_path}: zarr={scale_zyx.tolist()} vs biohub.constants.SCALE={expected.tolist()}"
+            f"Voxel scale mismatch for {zarr_path}: zarr={scale_zyx.tolist()} vs "
+            f"biohub.constants.SCALE={expected.tolist()}"
         )
     return scale_zyx
 
 
 def _compute_window_scale(unique_raw: dict[int, np.ndarray]) -> tuple[float, float]:
-    """Compute (lo, span) from unique frames in the 3-frame request window."""
+    """Compute (lo, span) from unique frames inside the request's W+2 window."""
     samples = [arr[::2, ::4, ::4].ravel() for _, arr in sorted(unique_raw.items())]
     cat = np.concatenate(samples).astype(np.float32, copy=False)
     lo, hi = np.percentile(cat, [0.1, 99.9])
@@ -158,27 +165,24 @@ def _empty_feat_df() -> pd.DataFrame:
 
 
 def _parse_peaks(peaks: Any) -> tuple[np.ndarray, np.ndarray]:
-    """Parse centroid_peaks output (voxel_idx [N, 3], scores [N]) into (int64, float64)."""
-    if not isinstance(peaks, tuple) or len(peaks) != 2:
+    """Parse biohub.infer.centroid_peaks output: (coords [N, 3], scores [N]) tuple."""
+    if not (isinstance(peaks, tuple) and len(peaks) == 2):
         raise ValueError(
-            f"Expected centroid_peaks to return a 2-tuple (coords, scores), got {type(peaks).__name__}."
+            f"Unexpected centroid_peaks return type {type(peaks).__name__}; "
+            f"expected 2-tuple (coords [N, 3], scores [N])."
         )
-    raw_coords, raw_scores = peaks
-    coords_arr = np.asarray(raw_coords)
-    scores_arr = np.asarray(raw_scores)
+    coords_raw, scores_raw = peaks
+    coords_arr = np.asarray(coords_raw)
+    scores_arr = np.asarray(scores_raw, dtype=np.float64)
     if coords_arr.size == 0 and scores_arr.size == 0:
         return np.zeros((0, 3), dtype=np.int64), np.zeros((0,), dtype=np.float64)
     if coords_arr.ndim != 2 or coords_arr.shape[1] != 3:
-        raise ValueError(
-            f"Unexpected centroid_peaks coords shape {coords_arr.shape}; expected (N, 3)."
-        )
+        raise ValueError(f"Expected peak coords shape (N, 3), got {coords_arr.shape}")
     if scores_arr.ndim != 1 or scores_arr.shape[0] != coords_arr.shape[0]:
         raise ValueError(
-            f"Unexpected centroid_peaks scores shape {scores_arr.shape} for {coords_arr.shape[0]} coords; expected (N,)."
+            f"Expected peak scores shape ({coords_arr.shape[0]},), got {scores_arr.shape}"
         )
-    coords = np.rint(coords_arr).astype(np.int64)
-    scores = scores_arr.astype(np.float64)
-    return coords, scores
+    return np.rint(coords_arr).astype(np.int64), scores_arr
 
 
 class UNetTemporalDiffErodeDetector:
@@ -214,20 +218,17 @@ class UNetTemporalDiffErodeDetector:
         if not isinstance(self.yaml_cfg, dict):
             raise ValueError(f"Invalid YAML config at {config_path}")
 
-        # Verify config.yaml features section matches ck["cfg"]["features"] inside last.pt
         ck = torch.load(str(weights_path), map_location="cpu", weights_only=False)
         if "cfg" not in ck or "features" not in ck["cfg"]:
             raise KeyError(f"Checkpoint {weights_path} missing ck['cfg']['features']")
         _assert_cfg_equal(self.yaml_cfg["features"], ck["cfg"]["features"], "features")
         del ck
 
-        # load_checkpoint returns (model, cfg, builder)
-        loaded = load_checkpoint(str(weights_path), device="cpu")
-        self.model, self.cfg, self.builder = loaded[0], loaded[1], loaded[2]
+        # biohub/infer.py load_checkpoint returns (model.to(device).eval(), cfg, builder)
+        self.model, self.cfg, self.builder = load_checkpoint(str(weights_path), device="cpu")
         self.model.eval()
-        self.fc = self.cfg.features
+        self.fc = self.builder.fc
 
-        # Locked architecture / feature-contract assertions for temporal_diff+erode@small
         assert self.fc.kind == "temporal_diff", f"Expected kind='temporal_diff', got {self.fc.kind!r}"
         assert list(self.fc.extras) == ["erode"], f"Expected extras=['erode'], got {list(self.fc.extras)!r}"
         assert self.builder.before == 1 and self.builder.after == 1, (
@@ -260,17 +261,28 @@ class UNetTemporalDiffErodeDetector:
         run_id = req["run_id"]
         video_id = req["video_id"]
         zarr_path = req["zarr_path"]
-        t = int(req["t"])
+        window_id = int(req["window_id"])
+        t_start = int(req["t_start"])
+        t_end = int(req["t_end"])
         total_frames = int(req["total_frames"])
         frame_indices = [int(i) for i in req["frame_indices"]]
 
-        if len(frame_indices) != 3:
-            raise ValueError(f"Expected 3 frame_indices, got {frame_indices}")
-        if frame_indices[1] != t:
-            raise ValueError(f"Center frame index {frame_indices[1]} != t ({t})")
-        for idx in frame_indices:
-            if not (0 <= idx < total_frames):
-                raise ValueError(f"frame_index {idx} out of bounds for total_frames={total_frames}")
+        if window_id < 0:
+            raise ValueError(f"window_id must be >= 0, got {window_id}")
+        if total_frames <= 0:
+            raise ValueError(f"total_frames must be > 0, got {total_frames}")
+        if not (0 <= t_start <= t_end < total_frames):
+            raise ValueError(
+                f"Invalid target window [{t_start}, {t_end}] for total_frames={total_frames}"
+            )
+
+        expected_targets = list(range(t_start, t_end + 1))
+        expected_indices = [max(0, t_start - 1)] + expected_targets + [min(total_frames - 1, t_end + 1)]
+        if frame_indices != expected_indices:
+            raise ValueError(
+                f"Invalid frame_indices for window [{t_start}, {t_end}] (T={total_frames}): "
+                f"expected {expected_indices}, got {frame_indices}"
+            )
 
         if zarr_path not in self._validated_zarrs:
             _read_and_validate_zarr_scale(zarr_path)
@@ -285,122 +297,146 @@ class UNetTemporalDiffErodeDetector:
                 f"Zarr frame count mismatch for {zarr_path}: arr.shape[0]={arr.shape[0]} vs total_frames={total_frames}"
             )
 
-        # Read only unique frames inside the 3-frame window
+        # Read only unique indices across the W+2 clamped request window
         unique_raw: dict[int, np.ndarray] = {}
         for idx in sorted(set(frame_indices)):
             vol = np.asarray(arr[idx])
             if vol.ndim != 3:
-                raise ValueError(f"Expected 3D frame (Z, Y, X) for {zarr_path}[{idx}], got shape {vol.shape}")
+                raise ValueError(
+                    f"Expected 3D frame (Z, Y, X) for {zarr_path}[{idx}], got shape {vol.shape}"
+                )
             unique_raw[idx] = vol
 
-        i_prev, i_cur = frame_indices[0], frame_indices[1]
-        dup_frame = False if t == 0 else bool(np.array_equal(unique_raw[i_prev], unique_raw[i_cur]))
+        # Compute dup_frame per target frame using global t before releasing raw arrays
+        dup_flags: dict[int, bool] = {
+            t: (False if t == 0 else bool(np.array_equal(unique_raw[max(0, t - 1)], unique_raw[t])))
+            for t in expected_targets
+        }
 
         sc = _compute_window_scale(unique_raw)
-        # VERIFY against your local biohub/data/norm.py: confirm norm_raw(frame, sc) signature & clipping
         normed: dict[int, np.ndarray] = {
             idx: np.asarray(norm_raw(raw_vol, sc), dtype=np.float32)
             for idx, raw_vol in unique_raw.items()
         }
         del unique_raw
 
-        Z, Y, X = normed[i_cur].shape
-        stack_np = np.stack([normed[idx] for idx in frame_indices], axis=0)[None]  # (1, 3, Z, Y, X)
-        del normed
-        stack = torch.from_numpy(stack_np).to(dtype=torch.float32)
-
-        # Single-pass temporal_diff+erode computation (bit-for-bit match to WithExtras(TemporalDiff, ["erode"]))
-        R = stack[:, 1:2].clone()
-        P = self.builder.p(stack)
-        E = erode_t(P, self.fc.erode_um)
-        x = torch.cat([R, R - stack[:, 0:1], stack[:, 2:3] - R, P, E.to(P.dtype)], dim=1).float()
-        del stack
-        assert x.shape[1] == 5, f"Expected 5 input channels, got {x.shape[1]}"
-
-        with torch.inference_mode():
-            heat = torch.sigmoid(self.model(x))[0, 0].float().cpu()
-        del x
-
-        peaks = centroid_peaks(heat, self.eval_floor, self.eval_nms, self.eval_dup_um)
-        del heat
-        coords, scores = _parse_peaks(peaks)
-        n = int(coords.shape[0])
-
-        if n == 0:
-            det_df = _empty_det_df()
-            feat_df = _empty_feat_df()
-        else:
-            z_i, y_i, x_i = coords[:, 0], coords[:, 1], coords[:, 2]
-            if not (
-                np.all((z_i >= 0) & (z_i < Z))
-                and np.all((y_i >= 0) & (y_i < Y))
-                and np.all((x_i >= 0) & (x_i < X))
-            ):
-                raise ValueError(
-                    f"Peak coordinates out of bounds for {video_id} t={t} shape={(Z, Y, X)}"
-                )
-            if not np.all(np.isfinite(scores)):
-                raise ValueError(f"Non-finite detection scores for {video_id} t={t}")
-
-            # Run dog_t ONLY when len(peaks) > 0 (required by tracker v4 even though detector uses [erode])
-            D = dog_t(P, self.fc.dog_um, self.fc.dog_gain)
-
-            r_np = R[0, 0].numpy()
-            p_np = P[0, 0].numpy()
-            d_np = D[0, 0].numpy()
-            e_np = E[0, 0].numpy()
-
-            raw_vals = r_np[z_i, y_i, x_i].astype(np.float32, copy=False)
-            p_vals = p_np[z_i, y_i, x_i].astype(np.float32, copy=False)
-            dog_vals = d_np[z_i, y_i, x_i].astype(np.float32, copy=False)
-            erode_vals = e_np[z_i, y_i, x_i].astype(np.float32, copy=False)
-            del D
-
-            if not (
-                np.all(np.isfinite(raw_vals))
-                and np.all(np.isfinite(p_vals))
-                and np.all(np.isfinite(dog_vals))
-                and np.all(np.isfinite(erode_vals))
-            ):
-                raise ValueError(f"Non-finite appearance features extracted for {video_id} t={t}")
-
-            det_df = pd.DataFrame({
-                "t": np.full(n, t, dtype=np.int64),
-                "z": z_i.astype(np.int64),
-                "y": y_i.astype(np.int64),
-                "x": x_i.astype(np.int64),
-                "z_um": z_i.astype(np.float64) * self.scale_zyx[0],
-                "y_um": y_i.astype(np.float64) * self.scale_zyx[1],
-                "x_um": x_i.astype(np.float64) * self.scale_zyx[2],
-                "score": scores.astype(np.float64),
-                "dup_frame": np.full(n, dup_frame, dtype=bool),
-            })[DET_COLUMNS]
-
-            # Unclipped float32 so graphio.py performs exact np.log(np.clip(x, 0, None) + 1e-3)
-            feat_df = pd.DataFrame({
-                "raw": raw_vals,
-                "P": p_vals,
-                "dog": dog_vals,
-                "erode": erode_vals,
-            })[FEAT_COLUMNS]
-
-        del R, P, E
-
         run_dir = self.output_root / run_id
-        det_shard = run_dir / "detections" / video_id / f"frame_{t:04d}.parquet"
-        feat_shard = run_dir / "features" / video_id / f"frame_{t:04d}.parquet"
-        _atomic_write_parquet(det_df, det_shard)
-        _atomic_write_parquet(feat_df, feat_shard)
+        shards: list[dict[str, Any]] = []
 
+        # Sequential per-target-frame loop keeps peak RAM flat across W
+        for t in expected_targets:
+            i_prev = max(0, t - 1)
+            i_cur = t
+            i_next = min(total_frames - 1, t + 1)
+            dup_frame = dup_flags[t]
+
+            Z, Y, X = normed[i_cur].shape
+            stack_np = np.stack([normed[i_prev], normed[i_cur], normed[i_next]], axis=0)[None]
+            stack = torch.from_numpy(stack_np).to(dtype=torch.float32)
+            del stack_np
+
+            # Single-pass temporal_diff+erode matching biohub/features/builders.py exactly
+            # (P depends strictly on centre frame R, so no cross-frame caching needed in non-overlapping windows)
+            R = stack[:, 1:2].clone()
+            P = self.builder.p(stack)
+            E = erode_t(P, self.fc.erode_um)
+            x = torch.cat([R, R - stack[:, 0:1], stack[:, 2:3] - R, P, E.to(P.dtype)], dim=1).float()
+            del stack
+            assert x.shape[1] == 5, f"Expected 5 input channels, got {x.shape[1]}"
+
+            # Keep heat as a CPU torch.Tensor for biohub.infer.centroid_peaks (uses F.max_pool3d)
+            with torch.inference_mode():
+                heat = torch.sigmoid(self.model(x))[0, 0].float()
+            del x
+
+            peaks = centroid_peaks(heat, self.eval_floor, self.eval_nms, self.eval_dup_um)
+            del heat
+            coords, scores = _parse_peaks(peaks)
+            n = int(coords.shape[0])
+
+            if n == 0:
+                det_df = _empty_det_df()
+                feat_df = _empty_feat_df()
+            else:
+                z_i, y_i, x_i = coords[:, 0], coords[:, 1], coords[:, 2]
+                if not (
+                    np.all((z_i >= 0) & (z_i < Z))
+                    and np.all((y_i >= 0) & (y_i < Y))
+                    and np.all((x_i >= 0) & (x_i < X))
+                ):
+                    raise ValueError(
+                        f"Peak coordinates out of bounds for {video_id} t={t} shape={(Z, Y, X)}"
+                    )
+                if not np.all(np.isfinite(scores)):
+                    raise ValueError(f"Non-finite detection scores for {video_id} t={t}")
+
+                # Run dog_t ONLY when n > 0 (required by tracker v4 even though detector uses [erode])
+                D = dog_t(P, self.fc.dog_um, self.fc.dog_gain)
+
+                raw_vals = R[0, 0].numpy()[z_i, y_i, x_i].astype(np.float32, copy=False)
+                p_vals = P[0, 0].numpy()[z_i, y_i, x_i].astype(np.float32, copy=False)
+                dog_vals = D[0, 0].numpy()[z_i, y_i, x_i].astype(np.float32, copy=False)
+                erode_vals = E[0, 0].numpy()[z_i, y_i, x_i].astype(np.float32, copy=False)
+                del D
+
+                if not (
+                    np.all(np.isfinite(raw_vals))
+                    and np.all(np.isfinite(p_vals))
+                    and np.all(np.isfinite(dog_vals))
+                    and np.all(np.isfinite(erode_vals))
+                ):
+                    raise ValueError(
+                        f"Non-finite appearance features extracted for {video_id} t={t}"
+                    )
+
+                det_df = pd.DataFrame({
+                    "t": np.full(n, t, dtype=np.int64),
+                    "z": z_i.astype(np.int64),
+                    "y": y_i.astype(np.int64),
+                    "x": x_i.astype(np.int64),
+                    "z_um": z_i.astype(np.float64) * self.scale_zyx[0],
+                    "y_um": y_i.astype(np.float64) * self.scale_zyx[1],
+                    "x_um": x_i.astype(np.float64) * self.scale_zyx[2],
+                    "score": scores.astype(np.float64),
+                    "dup_frame": np.full(n, dup_frame, dtype=bool),
+                })[DET_COLUMNS]
+
+                # Unclipped float32 so graphio.py performs exact np.log(np.clip(x, 0, None) + 1e-3)
+                feat_df = pd.DataFrame({
+                    "raw": raw_vals,
+                    "P": p_vals,
+                    "dog": dog_vals,
+                    "erode": erode_vals,
+                })[FEAT_COLUMNS]
+
+            del R, P, E
+
+            det_shard = run_dir / "detections" / video_id / f"frame_{t:04d}.parquet"
+            feat_shard = run_dir / "features" / video_id / f"frame_{t:04d}.parquet"
+            _atomic_write_parquet(det_df, det_shard)
+            _atomic_write_parquet(feat_df, feat_shard)
+            del det_df, feat_df
+
+            if i_prev < t:
+                normed.pop(i_prev, None)
+
+            shards.append({
+                "t": t,
+                "det_shard_path": str(det_shard),
+                "feat_shard_path": str(feat_shard),
+                "num_detections": n,
+                "dup_frame": dup_frame,
+            })
+
+        normed.clear()
         return {
             "run_id": run_id,
             "video_id": video_id,
-            "t": t,
+            "window_id": window_id,
+            "t_start": t_start,
+            "t_end": t_end,
             "total_frames": total_frames,
-            "det_shard_path": str(det_shard),
-            "feat_shard_path": str(feat_shard),
-            "num_detections": n,
-            "dup_frame": dup_frame,
+            "shards": shards,
         }
 
     def predict_batch(self, inputs: list[dict[str, Any]]) -> list[dict[str, Any]]:
