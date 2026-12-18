@@ -19,6 +19,7 @@ message DetectRequest {
   int32 t_end = 6;                  // inclusive global end frame
   int32 total_frames = 7;
   repeated int32 frame_indices = 8; // [max(0, t_start-1), t_start..t_end, min(T-1, t_end+1)]
+  string request_id = 9;
 }
 
 message FrameShard {
@@ -37,6 +38,12 @@ message DetectResponse {
   int32 t_end = 5;
   int32 total_frames = 6;
   repeated FrameShard shards = 7;
+  string pod_name = 8;
+  double queue_wait_s = 9;
+  double io_read_s = 10;
+  double infer_s = 11;
+  double io_write_s = 12;
+  double server_total_s = 13;
 }
 
 message TrackRequest {
@@ -59,4 +66,7 @@ message TrackResponse {
   double track_s = 9;
   double write_s = 10;
   string timing_json_path = 11;
+  string pod_name = 12;
+  double queue_wait_s = 13;
+  double server_total_s = 14;
 }

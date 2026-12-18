@@ -4,7 +4,8 @@ Fetches last.pt/config.yaml/metadata.json from MinIO, validates checkpoint/confi
 reads only unique frames inside a window's W+2 clamped indices, runs single-pass
 temporal_diff+erode matching biohub/features/{builders,filters}.py sequentially per target frame
 (flat peak RAM across W), samples unclipped float32 [raw, P, dog, erode] features for tracker v4,
-and writes per-frame Parquet shards atomically.
+writes per-frame Parquet shards atomically, and returns per-phase timings (io_read_s, infer_s,
+io_write_s).
 """
 from __future__ import annotations
 
@@ -33,25 +34,32 @@ FEAT_COLUMNS = ["raw", "P", "dog", "erode"]
 
 def _atomic_write_parquet(df: pd.DataFrame, dst: Path) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst.with_name(f"{dst.name}.tmp.{os.getpid()}")
-    df.to_parquet(tmp, index=False)
-    os.replace(tmp, dst)
+    tmp = dst.with_name(f"{dst.name}.tmp.{os.getpid()}.{time.time_ns()}")
+    try:
+        df.to_parquet(tmp, index=False)
+        os.replace(tmp, dst)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _download_and_verify(client: Minio, bucket: str, key: str, dst: Path) -> Path:
     dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst.with_name(f"{dst.name}.tmp.{os.getpid()}")
+    tmp = dst.with_name(f"{dst.name}.tmp.{os.getpid()}.{time.time_ns()}")
     stat = client.stat_object(bucket, key)
     if stat.size <= 0:
         raise ValueError(f"MinIO object is empty (0 bytes): s3://{bucket}/{key}")
-    client.fget_object(bucket, key, str(tmp))
-    actual_size = tmp.stat().st_size
-    if actual_size != stat.size:
+    try:
+        client.fget_object(bucket, key, str(tmp))
+        actual_size = tmp.stat().st_size
+        if actual_size != stat.size:
+            raise RuntimeError(
+                f"Downloaded size mismatch for s3://{bucket}/{key}: expected={stat.size}, actual={actual_size}"
+            )
+        os.replace(tmp, dst)
+    except Exception:
         tmp.unlink(missing_ok=True)
-        raise RuntimeError(
-            f"Downloaded size mismatch for s3://{bucket}/{key}: expected={stat.size}, actual={actual_size}"
-        )
-    os.replace(tmp, dst)
+        raise
     return dst
 
 
@@ -187,7 +195,7 @@ def _parse_peaks(peaks: Any) -> tuple[np.ndarray, np.ndarray]:
 
 class UNetTemporalDiffErodeDetector:
     def __init__(self) -> None:
-        torch_threads = int(os.environ.get("TORCH_NUM_THREADS", "6"))
+        torch_threads = int(os.environ.get("TORCH_NUM_THREADS", "1"))
         torch_interop = int(os.environ.get("TORCH_INTEROP_THREADS", "1"))
         torch.set_num_threads(torch_threads)
         try:
@@ -224,7 +232,6 @@ class UNetTemporalDiffErodeDetector:
         _assert_cfg_equal(self.yaml_cfg["features"], ck["cfg"]["features"], "features")
         del ck
 
-        # biohub/infer.py load_checkpoint returns (model.to(device).eval(), cfg, builder)
         self.model, self.cfg, self.builder = load_checkpoint(str(weights_path), device="cpu")
         self.model.eval()
         self.fc = self.builder.fc
@@ -251,6 +258,7 @@ class UNetTemporalDiffErodeDetector:
 
         print(
             f"[detect_unet] Ready: {prefix} | out_ch={self.builder.out_ch} "
+            f"| threads={torch_threads} interop={torch_interop} "
             f"| floor={self.eval_floor} nms={self.eval_nms} dup_um={self.eval_dup_um} "
             f"| dog_um={self.fc.dog_um} dog_gain={self.fc.dog_gain} erode_um={self.fc.erode_um} "
             f"| SCALE={self.scale_zyx.tolist()}",
@@ -284,6 +292,8 @@ class UNetTemporalDiffErodeDetector:
                 f"expected {expected_indices}, got {frame_indices}"
             )
 
+        # --- Phase 1: Zarr read + dup detection + window normalization ---
+        t_read0 = time.perf_counter()
         if zarr_path not in self._validated_zarrs:
             _read_and_validate_zarr_scale(zarr_path)
             self._validated_zarrs.add(zarr_path)
@@ -297,7 +307,6 @@ class UNetTemporalDiffErodeDetector:
                 f"Zarr frame count mismatch for {zarr_path}: arr.shape[0]={arr.shape[0]} vs total_frames={total_frames}"
             )
 
-        # Read only unique indices across the W+2 clamped request window
         unique_raw: dict[int, np.ndarray] = {}
         for idx in sorted(set(frame_indices)):
             vol = np.asarray(arr[idx])
@@ -307,7 +316,6 @@ class UNetTemporalDiffErodeDetector:
                 )
             unique_raw[idx] = vol
 
-        # Compute dup_frame per target frame using global t before releasing raw arrays
         dup_flags: dict[int, bool] = {
             t: (False if t == 0 else bool(np.array_equal(unique_raw[max(0, t - 1)], unique_raw[t])))
             for t in expected_targets
@@ -319,9 +327,12 @@ class UNetTemporalDiffErodeDetector:
             for idx, raw_vol in unique_raw.items()
         }
         del unique_raw
+        io_read_s = time.perf_counter() - t_read0
 
         run_dir = self.output_root / run_id
         shards: list[dict[str, Any]] = []
+        infer_s = 0.0
+        io_write_s = 0.0
 
         # Sequential per-target-frame loop keeps peak RAM flat across W
         for t in expected_targets:
@@ -330,13 +341,13 @@ class UNetTemporalDiffErodeDetector:
             i_next = min(total_frames - 1, t + 1)
             dup_frame = dup_flags[t]
 
+            # --- Phase 2: feature build + U-Net + peaks + dog_t ---
+            t_inf0 = time.perf_counter()
             Z, Y, X = normed[i_cur].shape
             stack_np = np.stack([normed[i_prev], normed[i_cur], normed[i_next]], axis=0)[None]
             stack = torch.from_numpy(stack_np).to(dtype=torch.float32)
             del stack_np
 
-            # Single-pass temporal_diff+erode matching biohub/features/builders.py exactly
-            # (P depends strictly on centre frame R, so no cross-frame caching needed in non-overlapping windows)
             R = stack[:, 1:2].clone()
             P = self.builder.p(stack)
             E = erode_t(P, self.fc.erode_um)
@@ -344,7 +355,6 @@ class UNetTemporalDiffErodeDetector:
             del stack
             assert x.shape[1] == 5, f"Expected 5 input channels, got {x.shape[1]}"
 
-            # Keep heat as a CPU torch.Tensor for biohub.infer.centroid_peaks (uses F.max_pool3d)
             with torch.inference_mode():
                 heat = torch.sigmoid(self.model(x))[0, 0].float()
             del x
@@ -354,10 +364,9 @@ class UNetTemporalDiffErodeDetector:
             coords, scores = _parse_peaks(peaks)
             n = int(coords.shape[0])
 
-            if n == 0:
-                det_df = _empty_det_df()
-                feat_df = _empty_feat_df()
-            else:
+            raw_vals = p_vals = dog_vals = erode_vals = None
+            z_i = y_i = x_i = None
+            if n > 0:
                 z_i, y_i, x_i = coords[:, 0], coords[:, 1], coords[:, 2]
                 if not (
                     np.all((z_i >= 0) & (z_i < Z))
@@ -370,9 +379,7 @@ class UNetTemporalDiffErodeDetector:
                 if not np.all(np.isfinite(scores)):
                     raise ValueError(f"Non-finite detection scores for {video_id} t={t}")
 
-                # Run dog_t ONLY when n > 0 (required by tracker v4 even though detector uses [erode])
                 D = dog_t(P, self.fc.dog_um, self.fc.dog_gain)
-
                 raw_vals = R[0, 0].numpy()[z_i, y_i, x_i].astype(np.float32, copy=False)
                 p_vals = P[0, 0].numpy()[z_i, y_i, x_i].astype(np.float32, copy=False)
                 dog_vals = D[0, 0].numpy()[z_i, y_i, x_i].astype(np.float32, copy=False)
@@ -388,7 +395,15 @@ class UNetTemporalDiffErodeDetector:
                     raise ValueError(
                         f"Non-finite appearance features extracted for {video_id} t={t}"
                     )
+            del R, P, E
+            infer_s += time.perf_counter() - t_inf0
 
+            # --- Phase 3: DataFrame construction + atomic Parquet writes ---
+            t_wr0 = time.perf_counter()
+            if n == 0:
+                det_df = _empty_det_df()
+                feat_df = _empty_feat_df()
+            else:
                 det_df = pd.DataFrame({
                     "t": np.full(n, t, dtype=np.int64),
                     "z": z_i.astype(np.int64),
@@ -409,13 +424,12 @@ class UNetTemporalDiffErodeDetector:
                     "erode": erode_vals,
                 })[FEAT_COLUMNS]
 
-            del R, P, E
-
             det_shard = run_dir / "detections" / video_id / f"frame_{t:04d}.parquet"
             feat_shard = run_dir / "features" / video_id / f"frame_{t:04d}.parquet"
             _atomic_write_parquet(det_df, det_shard)
             _atomic_write_parquet(feat_df, feat_shard)
             del det_df, feat_df
+            io_write_s += time.perf_counter() - t_wr0
 
             if i_prev < t:
                 normed.pop(i_prev, None)
@@ -437,6 +451,9 @@ class UNetTemporalDiffErodeDetector:
             "t_end": t_end,
             "total_frames": total_frames,
             "shards": shards,
+            "io_read_s": float(io_read_s),
+            "infer_s": float(infer_s),
+            "io_write_s": float(io_write_s),
         }
 
     def predict_batch(self, inputs: list[dict[str, Any]]) -> list[dict[str, Any]]:

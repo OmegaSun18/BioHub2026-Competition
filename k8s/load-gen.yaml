@@ -20,6 +20,8 @@ spec:
               value: "dns:///cell-detection:50051"
             - name: TRACKING_ADDR
               value: "dns:///cell-tracking:50051"
+            - name: GRPC_DNS_RESOLVER
+              value: "native"
             - name: DATA_ROOT
               value: "/mnt/data/biohub_working/split_dataset/test"
             - name: OUTPUT_ROOT
@@ -37,12 +39,6 @@ spec:
                 configMapKeyRef:
                   name: pipeline-config
                   key: TRACK_WINDOW_SIZE
-            - name: GRPC_RPC_TIMEOUT_S
-              value: "600"
-            - name: NUM_VIDEOS
-              value: "3"
-            - name: SAMPLE_SEED
-              value: "8001"
             - name: DET_MODEL_NAME
               valueFrom:
                 configMapKeyRef:
@@ -58,6 +54,37 @@ spec:
                 configMapKeyRef:
                   name: pipeline-config
                   key: TRK_MODEL_VERSION
+            # --- Phase 1 / T3 / T4 Load Controls ---
+            - name: DISPATCH_MODE
+              value: "trace"     # closed_loop | poisson | trace
+            - name: WINDOW_ORDER
+              value: "by_video"        # by_video | shuffled
+            - name: DETECT_CONCURRENCY
+              value: "1"               # used only in closed_loop
+            - name: ARRIVAL_RATE_WPS
+              value: "0.02125"            # used only in poisson
+            - name: POISSON_SEED
+              value: "8001"
+            - name: MAX_WINDOWS
+              value: "0"               # 0 = all windows of selected videos
+            - name: WARMUP_WINDOWS
+              value: "0"
+            - name: RUN_TRACKING
+              value: "true"
+            - name: SLO_TARGET_S
+              value: "156.0"            # adjust after L0 calibration
+            - name: GRPC_RPC_TIMEOUT_S
+              value: "1800"
+            - name: TRACE_IN_PATH
+              value: "/mnt/data/pipeline_outputs/traces/ramp_trace.csv"
+            - name: TRACE_OUT_PATH
+              value: ""
+            - name: NUM_VIDEOS
+              value: "1"
+            - name: SAMPLE_SEED
+              value: "8001"
+            - name: VIDEO_NAMES
+              value: ""                # comma-separated override to pin videos
             - name: EVAL_VENV_PYTHON
               value: "/opt/eval-venv/bin/python"
             - name: EVAL_SCRIPT_PATH
