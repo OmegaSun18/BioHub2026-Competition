@@ -6,10 +6,13 @@ RUN pip install -r /tmp/requirements-tracking.txt \
 
 COPY UNET_RUNS/biohub_tracker/tracker/ /app/tracker/
 COPY inference_codes/track_kalman_v4.py /app/inference_codes/track_kalman_v4.py
+COPY inference_codes/track_kalman_v4_windowed.py /app/inference_codes/track_kalman_v4_windowed.py
 
 RUN python -c "\
-import importlib.metadata, polars, geff, scipy, pandas, pyarrow, minio, zarr; \
+import importlib.metadata, py_compile, polars, geff, scipy, pandas, pyarrow, minio, zarr; \
 import tracker.cli, tracker.graphio, tracker.link, tracker.score; \
+py_compile.compile('/app/inference_codes/track_kalman_v4.py', doraise=True); \
+py_compile.compile('/app/inference_codes/track_kalman_v4_windowed.py', doraise=True); \
 tv = importlib.metadata.version('tracksdata'); \
 assert tv == '0.1.0rc12', f'Bad tracksdata version: {tv}'; \
 print(f'tracking image OK: tracksdata={tv}')"

@@ -14,6 +14,452 @@ data:
   TRK_MODEL_VERSION: "v4"
   OUTPUT_ROOT: "/mnt/data/pipeline_outputs"
   MODEL_CACHE_DIR: "/tmp/models"
-  WINDOW_SIZE: "1"
-  TRACK_WINDOW_SIZE: "full"
+  WINDOW_SIZE: "10"
+  TRACK_WINDOW_SIZE: "10"
   SHARD_BARRIER_TIMEOUT_S: "600"
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: minio-credentials
+type: Opaque
+stringData:
+  MINIO_ACCESS_KEY: "minioadmin"
+  MINIO_SECRET_KEY: "minioadmin"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cell-detection
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: cell-detection
+  template:
+    metadata:
+      labels:
+        app: cell-detection
+    spec:
+      containers:
+        - name: cell-detection
+          image: biohub-detection:latest
+          imagePullPolicy: Never
+          ports:
+            - name: grpc
+              containerPort: 50051
+            - name: metrics
+              containerPort: 8000
+          env:
+            - name: SERVICE_TYPE
+              value: "detection"
+            - name: INFERENCE_CODE
+              value: "/app/inference_codes/detect_unet.py"
+            - name: GRPC_PORT
+              value: "50051"
+            - name: METRICS_PORT
+              value: "8000"
+            - name: MAX_BATCH_SIZE
+              valueFrom:
+                configMapKeyRef:
+                  name: pipeline-config
+                  key: MAX_BATCH_SIZE
+            - name: BATCH_TIMEOUT
+              valueFrom:
+                configMapKeyRef:
+                  name: pipeline-config
+                  key: BATCH_TIMEOUT
+            - name: MINIO_ENDPOINT
+              valueFrom:
+                configMapKeyRef:
+                  name: pipeline-config
+                  key: MINIO_ENDPOINT
+            - name: MINIO_BUCKET
+              valueFrom:
+                configMapKeyRef:
+                  name: pipeline-config
+                  key: MINIO_BUCKET
+            - name: MINIO_SECURE
+              valueFrom:
+                configMapKeyRef:
+                  name: pipeline-config
+                  key: MINIO_SECURE
+            - name: MODEL_NAME
+              valueFrom:
+                configMapKeyRef:
+                  name: pipeline-config
+                  key: DET_MODEL_NAME
+            - name: MODEL_VERSION
+              valueFrom:
+                configMapKeyRef:
+                  name: pipeline-config
+                  key: DET_MODEL_VERSION
+            - name: OUTPUT_ROOT
+              valueFrom:
+                configMapKeyRef:
+                  name: pipeline-config
+                  key: OUTPUT_ROOT
+            - name: MODEL_CACHE_DIR
+              valueFrom:
+                configMapKeyRef:
+                  name: pipeline-config
+                  key: MODEL_CACHE_DIR
+            - name: MINIO_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: minio-credentials
+                  key: MINIO_ACCESS_KEY
+            - name: MINIO_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: minio-credentials
+                  key: MINIO_SECRET_KEY
+            - name: OMP_NUM_THREADS
+              value: "6"
+            - name: MKL_NUM_THREADS
+              value: "6"
+            - name: OPENBLAS_NUM_THREADS
+              value: "6"
+            - name: NUMEXPR_NUM_THREADS
+              value: "6"
+            - name: TORCH_NUM_THREADS
+              value: "6"
+            - name: TORCH_INTEROP_THREADS
+              value: "1"
+          resources:
+            requests:
+              cpu: "4"
+              memory: "4Gi"
+            limits:
+              cpu: "6"
+              memory: "9Gi"
+          readinessProbe:
+            tcpSocket:
+              port: 50051
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            failureThreshold: 24
+          livenessProbe:
+            tcpSocket:
+              port: 50051
+            initialDelaySeconds: 60
+            periodSeconds: 15
+          volumeMounts:
+            - name: test-data
+              mountPath: /mnt/data/biohub_working/split_dataset/test
+              readOnly: true
+            - name: pipeline-outputs
+              mountPath: /mnt/data/pipeline_outputs
+            - name: model-cache
+              mountPath: /tmp/models
+      volumes:
+        - name: test-data
+          hostPath:
+            path: /mnt/data/biohub_working/split_dataset/test
+            type: Directory
+        - name: pipeline-outputs
+          hostPath:
+            path: /mnt/data/pipeline_outputs
+            type: DirectoryOrCreate
+        - name: model-cache
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: cell-detection
+spec:
+  clusterIP: None
+  selector:
+    app: cell-detection
+  ports:
+    - name: grpc
+      port: 50051
+      targetPort: 50051
+    - name: metrics
+      port: 8000
+      targetPort: 8000
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cell-tracking
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: cell-tracking
+  template:
+    metadata:
+      labels:
+        app: cell-tracking
+    spec:
+      containers:
+        - name: cell-tracking
+          image: biohub-tracking:latest
+          imagePullPolicy: Never
+          ports:
+            - name: grpc
+              containerPort: 50051
+            - name: metrics
+              containerPort: 8000
+          env:
+            - name: SERVICE_TYPE
+              value: "tracking"
+            - name: INFERENCE_CODE
+              value: "/app/inference_codes/track_kalman_v4_windowed.py"
+            - name: GRPC_PORT
+              value: "50051"
+            - name: METRICS_PORT
+              value: "8000"
+            - name: MAX_BATCH_SIZE
+              valueFrom:
+                configMapKeyRef:
+                  name: pipeline-config
+                  key: MAX_BATCH_SIZE
+            - name: BATCH_TIMEOUT
+              valueFrom:
+                configMapKeyRef:
+                  name: pipeline-config
+                  key: BATCH_TIMEOUT
+            - name: MINIO_ENDPOINT
+              valueFrom:
+                configMapKeyRef:
+                  name: pipeline-config
+                  key: MINIO_ENDPOINT
+            - name: MINIO_BUCKET
+              valueFrom:
+                configMapKeyRef:
+                  name: pipeline-config
+                  key: MINIO_BUCKET
+            - name: MINIO_SECURE
+              valueFrom:
+                configMapKeyRef:
+                  name: pipeline-config
+                  key: MINIO_SECURE
+            - name: MODEL_NAME
+              valueFrom:
+                configMapKeyRef:
+                  name: pipeline-config
+                  key: TRK_MODEL_NAME
+            - name: MODEL_VERSION
+              valueFrom:
+                configMapKeyRef:
+                  name: pipeline-config
+                  key: TRK_MODEL_VERSION
+            - name: OUTPUT_ROOT
+              valueFrom:
+                configMapKeyRef:
+                  name: pipeline-config
+                  key: OUTPUT_ROOT
+            - name: MODEL_CACHE_DIR
+              valueFrom:
+                configMapKeyRef:
+                  name: pipeline-config
+                  key: MODEL_CACHE_DIR
+            - name: SHARD_BARRIER_TIMEOUT_S
+              valueFrom:
+                configMapKeyRef:
+                  name: pipeline-config
+                  key: SHARD_BARRIER_TIMEOUT_S
+            - name: TRACK_WINDOW_SIZE
+              valueFrom:
+                configMapKeyRef:
+                  name: pipeline-config
+                  key: TRACK_WINDOW_SIZE
+            - name: MINIO_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: minio-credentials
+                  key: MINIO_ACCESS_KEY
+            - name: MINIO_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: minio-credentials
+                  key: MINIO_SECRET_KEY
+            - name: OMP_NUM_THREADS
+              value: "2"
+            - name: OPENBLAS_NUM_THREADS
+              value: "1"
+            - name: MKL_NUM_THREADS
+              value: "1"
+            - name: NUMEXPR_NUM_THREADS
+              value: "1"
+          resources:
+            requests:
+              cpu: "1"
+              memory: "2Gi"
+            limits:
+              cpu: "2"
+              memory: "4Gi"
+          readinessProbe:
+            tcpSocket:
+              port: 50051
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            failureThreshold: 24
+          livenessProbe:
+            tcpSocket:
+              port: 50051
+            initialDelaySeconds: 60
+            periodSeconds: 15
+          volumeMounts:
+            # Intentionally NO ground-truth mount in the tracking pod
+            - name: pipeline-outputs
+              mountPath: /mnt/data/pipeline_outputs
+            - name: model-cache
+              mountPath: /tmp/models
+      volumes:
+        - name: pipeline-outputs
+          hostPath:
+            path: /mnt/data/pipeline_outputs
+            type: DirectoryOrCreate
+        - name: model-cache
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: cell-tracking
+spec:
+  clusterIP: None
+  selector:
+    app: cell-tracking
+  ports:
+    - name: grpc
+      port: 50051
+      targetPort: 50051
+    - name: metrics
+      port: 8000
+      targetPort: 8000
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prometheus-config
+data:
+  prometheus.yml: |
+    global:
+      scrape_interval: 5s
+    scrape_configs:
+      - job_name: cell-detection
+        dns_sd_configs:
+          - names:
+              - cell-detection.default.svc.cluster.local
+            type: A
+            port: 8000
+      - job_name: cell-tracking
+        dns_sd_configs:
+          - names:
+              - cell-tracking.default.svc.cluster.local
+            type: A
+            port: 8000
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prometheus
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: prometheus
+  template:
+    metadata:
+      labels:
+        app: prometheus
+    spec:
+      containers:
+        - name: prometheus
+          image: prom/prometheus:latest
+          imagePullPolicy: IfNotPresent
+          args:
+            - --config.file=/etc/prometheus/prometheus.yml
+            - --storage.tsdb.path=/prometheus
+          ports:
+            - containerPort: 9090
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "256Mi"
+            limits:
+              cpu: "500m"
+              memory: "512Mi"
+          volumeMounts:
+            - name: config
+              mountPath: /etc/prometheus
+      volumes:
+        - name: config
+          configMap:
+            name: prometheus-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: prometheus
+spec:
+  selector:
+    app: prometheus
+  ports:
+    - port: 9090
+      targetPort: 9090
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-datasources
+data:
+  prometheus.yaml: |
+    apiVersion: 1
+    datasources:
+      - name: Prometheus
+        type: prometheus
+        access: proxy
+        url: http://prometheus:9090
+        isDefault: true
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: grafana
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: grafana
+  template:
+    metadata:
+      labels:
+        app: grafana
+    spec:
+      containers:
+        - name: grafana
+          image: grafana/grafana:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 3000
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "256Mi"
+            limits:
+              cpu: "500m"
+              memory: "512Mi"
+          volumeMounts:
+            - name: datasources
+              mountPath: /etc/grafana/provisioning/datasources
+      volumes:
+        - name: datasources
+          configMap:
+            name: grafana-datasources
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: grafana
+spec:
+  selector:
+    app: grafana
+  ports:
+    - port: 3000
+      targetPort: 3000
